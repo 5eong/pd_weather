@@ -1,0 +1,26 @@
+__pycache__/
+.claude/
+.history/
+CHELSA/
+climate-downscaling-sea/checkpoints/
+climate-downscaling-sea/data/cache/
+climate-downscaling-sea/data/daymet/
+climate-downscaling-sea/data/era5_finetune/
+climate-downscaling-sea/data/era5_pretrain/
+climate-downscaling-sea/data/processed/
+climate-downscaling-sea/data/static/
+climate-downscaling-sea/data/stations/
+climate-downscaling-sea/test/
+
+# ClimateDiffuse - ignore everything except src/ (which is needed for imports)
+ClimateDiffuse/.gitattributes
+ClimateDiffuse/.gitignore
+ClimateDiffuse/Model_chpt/
+ClimateDiffuse/README.md
+ClimateDiffuse/data/
+ClimateDiffuse/download_ERA5/
+ClimateDiffuse/environment.yml
+ClimateDiffuse/example.png
+ClimateDiffuse/examples/
+ClimateDiffuse/inference/
+ClimateDiffuse/Model_chpt/

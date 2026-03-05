@@ -1,0 +1,99 @@
+# Training Configuration for ClimateDiffuse SEA Downscaling
+
+# ============================================================================
+# PRETRAIN: ERA5-Land -> DAYMET
+# ============================================================================
+pretrain:
+  # Data
+  patch_size: 96               # Patch size for training (reduced to fit 131x107 domain)
+  patches_per_image: 32        # Number of random patches per day (increased for large PNW domain)
+  augment: true                # Enable data augmentation (flips, rotations)
+  use_chelsa: false            # Use CHELSA climate data as additional conditioning (requires download)
+
+  # Training
+  epochs: 200                  # Number of training epochs
+  batch_size: 32               # Batch size (adjust based on GPU memory)
+  lr: 1e-4                     # Learning rate
+
+  # Model architecture
+  model_channels: 96           # Base channel count in UNet (increased from 64)
+  channel_mult: [1, 2, 2, 4]   # Channel multipliers per resolution
+  num_blocks: 2                # Number of ResNet blocks per resolution
+  attn_resolutions: [16, 8]    # Resolutions to apply attention
+  dropout: 0.1                 # Dropout rate
+
+  # Checkpointing
+  checkpoint_dir: "checkpoints"
+  save_interval: 10            # Save checkpoint every N epochs
+
+  # Device
+  device: "auto"               # "cuda", "cpu", or "auto" (auto-detect)
+
+
+# ============================================================================
+# FINETUNE: ERA5-Land -> Weather Stations
+# ============================================================================
+finetune:
+  # Data
+  patch_size: 96               # Patch size for training (reduced to fit domain)
+  patches_per_image: 32        # Number of random patches per day (increased for large SEA domain)
+  augment: true                # Enable data augmentation
+  use_chelsa: false            # Use CHELSA climate data as additional conditioning (requires download)
+
+  # Train/Test Split (spatial split by weather station)
+  split: true                  # Enable train/test split by station
+  test_fraction: 0.2           # Fraction of stations for test set (20%)
+  split_seed: 42               # Random seed for reproducible split
+
+  # Training
+  epochs: 50                   # Fewer epochs for fine-tuning
+  batch_size: 32               # Smaller batch for station-based training
+  lr: 1e-5                     # Lower learning rate for fine-tuning
+
+  # Model architecture (must match pretrain for weight loading)
+  model_channels: 96           # Increased from 64 for better capacity
+  channel_mult: [1, 2, 2, 4]
+  num_blocks: 2
+  attn_resolutions: [16, 8]
+  dropout: 0.1
+
+  # Checkpointing
+  checkpoint_dir: "checkpoints"
+  pretrained_checkpoint: "checkpoints/daymet_pretrain_best.pt"  # Path to pretrain weights
+  save_interval: 5
+
+  # Evaluation
+  val_interval: 5              # Compute skill scores every N epochs
+  val_samples: 128             # Number of validation samples (increased for sparse variables like prcp)
+  diffusion_steps: 18          # Diffusion steps for sampling during eval
+  num_ensemble: 4              # Number of ensemble members for MAE and CRPS evaluation
+
+  # Device
+  device: "auto"
+
+
+# ============================================================================
+# NOTES
+# ============================================================================
+#
+# Patch-based Training:
+# - Both coarse and fine patches are 64x64 pixels (reduced to fit current domain size)
+# - The model learns to enhance coarse features to fine details at the same resolution
+# - Random patches are extracted during training for better coverage
+#
+# Data Augmentation:
+# - Random horizontal flip (50% chance)
+# - Random vertical flip (50% chance)
+# - Random 90° rotation (0°, 90°, 180°, 270°)
+# - Applied to both input and target (and mask for finetune)
+#
+# Resolution:
+# - Pretrain: ~1km (DAYMET) from ~9km (ERA5-Land)
+# - Finetune: ~1km (stations) from ~9km (ERA5-Land)
+# - Same downscaling ratio maintained for transfer learning
+#
+# Device Selection:
+# - CUDA: Best performance (recommended)
+# - CPU: Works but slow (~2 min/batch for finetune)
+# - MPS: Not recommended (tensor size limits for large resolutions)
+#
