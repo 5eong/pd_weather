@@ -138,68 +138,64 @@ def assign_stations_to_pixels(stations_df, grid):
     return stations
 
 
-def create_station_raster(stations_df, stations_pixels, grid):
+def create_station_sparse(stations_df, stations_pixels):
     """
-    Create the station raster array.
+    Create sparse station data indexed by station rather than by grid pixel.
+
+    Instead of a dense (T, V, H, W) raster (typically ~95 GB of mostly NaN),
+    stores only the N_stations data points per time step as (T, N_stations, V).
 
     Args:
         stations_df: Full DataFrame with all daily observations
-        stations_pixels: DataFrame with station-to-pixel mapping
-        grid: Grid parameters dict
+        stations_pixels: DataFrame with station-to-pixel mapping (has 'row', 'col')
 
     Returns:
-        Tuple of (station_raster, station_mask, dates)
+        rows: (N_stations,) int32 - pixel row index per station
+        cols: (N_stations,) int32 - pixel col index per station
+        values: (T, N_stations, V) float32 - observations (NaN for missing)
+        dates: (T,) datetime64[D]
+        station_ids: (N_stations,) object array of station ID strings
     """
-    print("\n--- Creating Station Raster ---")
+    print("\n--- Creating Sparse Station Data ---")
 
-    # Get unique dates
-    dates = pd.to_datetime(stations_df['date'].unique())
-    dates = np.sort(dates)
+    dates = sorted(pd.to_datetime(stations_df['date'].unique()))
     n_times = len(dates)
     date_to_idx = {d: i for i, d in enumerate(dates)}
 
-    # Variables to include (tmax, tmin, prcp, vp)
+    station_ids = stations_pixels['station_id'].values
+    rows = stations_pixels['row'].values.astype(np.int32)
+    cols = stations_pixels['col'].values.astype(np.int32)
+    n_stations = len(station_ids)
     n_vars = len(STATION_VARIABLES)
 
+    size_mb = n_times * n_stations * n_vars * 4 / 1024**2
     print(f"  Time steps: {n_times}")
+    print(f"  Stations: {n_stations}")
     print(f"  Variables: {STATION_VARIABLES}")
-    print(f"  Grid shape: {grid['shape']}")
+    print(f"  Data array: ({n_times}, {n_stations}, {n_vars}) = {size_mb:.1f} MB")
 
-    # Initialize raster with NaN
-    raster = np.full((n_times, n_vars, grid['n_lat'], grid['n_lon']), np.nan, dtype=np.float32)
+    values = np.full((n_times, n_stations, n_vars), np.nan, dtype=np.float32)
+    station_id_to_idx = {sid: i for i, sid in enumerate(station_ids)}
 
-    # Initialize mask
-    mask = np.zeros(grid['shape'], dtype=bool)
-
-    # Create station_id to pixel mapping
-    pixel_map = {row['station_id']: (row['row'], row['col'])
-                 for _, row in stations_pixels.iterrows()}
-
-    # Fill raster with station data
     n_filled = 0
     for _, row in stations_df.iterrows():
-        station_id = row['station_id']
-        if station_id not in pixel_map:
+        sid = row['station_id']
+        if sid not in station_id_to_idx:
             continue
-
-        r, c = pixel_map[station_id]
+        s = station_id_to_idx[sid]
         date = pd.to_datetime(row['date'])
         if date not in date_to_idx:
             continue
-
         t = date_to_idx[date]
-        mask[r, c] = True
-
         for v, var in enumerate(STATION_VARIABLES):
             val = row[var]
             if pd.notna(val):
-                raster[t, v, r, c] = val
+                values[t, s, v] = val
                 n_filled += 1
 
     print(f"  Filled {n_filled:,} values")
-    print(f"  Station pixels: {mask.sum()}")
 
-    return raster, mask, dates
+    return rows, cols, values, np.array(dates).astype('datetime64[D]'), station_ids
 
 
 def create_coverage_map(stations_pixels, grid, output_file):
@@ -272,22 +268,27 @@ def main():
     # Step 2: Assign stations to pixels
     stations_pixels = assign_stations_to_pixels(stations_df, grid)
 
-    # Step 3: Create station raster
-    raster, mask, dates = create_station_raster(stations_df, stations_pixels, grid)
+    # Step 3: Create sparse station data
+    rows, cols, values, dates, station_ids = create_station_sparse(stations_df, stations_pixels)
+
+    # Build mask from sparse pixel indices
+    mask = np.zeros(grid['shape'], dtype=bool)
+    mask[rows, cols] = True
 
     # Save outputs
     print("\n--- Saving Outputs ---")
 
+    sparse_file = STATIONS_DIR / "station_sparse.npz"
+    np.savez(sparse_file, rows=rows, cols=cols, values=values,
+             dates=dates, station_ids=station_ids)
+    print(f"  Saved: {sparse_file}")
+    print(f"    rows/cols: {rows.shape}, values: {values.shape}")
+    print(f"    Size: {sparse_file.stat().st_size / 1024**2:.1f} MB")
+
     mask_file = STATIONS_DIR / "station_mask.npy"
     np.save(mask_file, mask)
     print(f"  Saved: {mask_file}")
-    print(f"    Shape: {mask.shape}, dtype: {mask.dtype}")
-    print(f"    True pixels: {mask.sum()}")
-
-    raster_file = STATIONS_DIR / "station_raster.npy"
-    np.save(raster_file, raster)
-    print(f"  Saved: {raster_file}")
-    print(f"    Shape: {raster.shape}, dtype: {raster.dtype}")
+    print(f"    Shape: {mask.shape}, True pixels: {mask.sum()}")
 
     # Save grid info for later use
     grid_file = STATIONS_DIR / "grid_info.npz"
@@ -317,7 +318,7 @@ def main():
     # Data completeness by variable
     print("\n  Data completeness at station pixels:")
     for v, var in enumerate(STATION_VARIABLES):
-        valid = np.isfinite(raster[:, v, mask])
+        valid = np.isfinite(values[:, :, v])
         pct = 100 * valid.sum() / valid.size if valid.size > 0 else 0
         print(f"    {var}: {pct:.1f}% valid")
 

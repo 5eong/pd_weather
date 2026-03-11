@@ -3,7 +3,7 @@
 Unified ERA5-Land download script for both pre-training and fine-tuning.
 
 Downloads ERA5-Land at 0.1° resolution (~9km) for:
-- Pretrain: US Pacific Northwest (PRETRAIN_DOMAIN, PRETRAIN_YEARS)
+- Pretrain: Mexico and Central America (PRETRAIN_DOMAIN, PRETRAIN_YEARS)
 - Finetune: SEA/Thailand (FINETUNE_DOMAIN, FINETUNE_YEARS)
 
 Variables downloaded:
@@ -202,7 +202,8 @@ def download_era5_static(
                 'day': '01',
                 'time': '00:00',
                 'area': area,
-                'format': 'netcdf',
+                'data_format': 'netcdf',
+                'download_format': 'unarchived',
             },
             str(output_path)
         )

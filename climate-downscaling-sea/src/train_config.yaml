@@ -1,99 +1,131 @@
-# Training Configuration for ClimateDiffuse SEA Downscaling
+# ClimateDiffuse SEA Downscaling — Training Configuration
 
-# ============================================================================
+# ==========================================================================
 # PRETRAIN: ERA5-Land -> DAYMET
-# ============================================================================
+# ==========================================================================
 pretrain:
   # Data
-  patch_size: 96               # Patch size for training (reduced to fit 131x107 domain)
-  patches_per_image: 32        # Number of random patches per day (increased for large PNW domain)
-  augment: true                # Enable data augmentation (flips, rotations)
-  use_chelsa: false            # Use CHELSA climate data as additional conditioning (requires download)
+  patch_size: 96                      # Spatial patch size in pixels (must match preprocessing)
+  patches_per_image: 512              # Patches sampled per day during preprocessing
+  augment: true                       # Random flips + 90° rotations on input/target
+  use_chelsa: false                   # Add CHELSA climate data as extra conditioning channels
+  coarse_source: "daymet"             # Coarse input source: "era5land" or "daymet"
+                                      #   era5land: use ERA5-Land reanalysis (default)
+                                      #   daymet:   downsample DAYMET → 9km → upsample back
+                                      #             eliminates ERA5-DAYMET mismatch ceiling
+
+  # Conditioning mode
+  conditioning: "residual"              # How conditioning enters the model:
+                                      #   "concat":       current method — raw channel concatenation
+                                      #   "residual":     model predicts fine - upsample(coarse)
+                                      #   "cfg":          classifier-free guidance (random cond dropout)
+                                      #   "residual+cfg": both residual prediction and CFG
+  cfg_dropout: 0.1                    # CFG: probability of dropping conditioning during training
+  guidance_scale: 1.5                 # CFG: guidance scale at inference (1.0 = no guidance)
 
   # Training
-  epochs: 200                  # Number of training epochs
-  batch_size: 32               # Batch size (adjust based on GPU memory)
-  lr: 1e-4                     # Learning rate
+  epochs: 200                         # Total training epochs
+  batch_size: 16                      # Samples per gradient step (adjust for GPU memory)
+  lr: 1e-4                            # Learning rate
+  max_patches_per_epoch: 6400         # Random subset per epoch (0 = use all patches)
 
-  # Model architecture
-  model_channels: 96           # Base channel count in UNet (increased from 64)
-  channel_mult: [1, 2, 2, 4]   # Channel multipliers per resolution
-  num_blocks: 2                # Number of ResNet blocks per resolution
-  attn_resolutions: [16, 8]    # Resolutions to apply attention
-  dropout: 0.1                 # Dropout rate
+  # Architecture
+  model_channels: 128                 # Base UNet channel count
+  channel_mult: [1, 2, 3, 4]          # Per-resolution channel multipliers (96->48->24->12 px)
+  num_blocks: 3                       # ResNet blocks per resolution level
+  attn_resolutions: [24, 12]          # Spatial sizes where self-attention is applied
+  dropout: 0.05                       # Dropout rate (lower = less regularization)
+  use_fp16: true                      # FP16 precision — halves VRAM usage
 
-  # Checkpointing
-  checkpoint_dir: "checkpoints"
-  save_interval: 10            # Save checkpoint every N epochs
+  # Diffusion / noise schedule
+  P_mean: -1.5                        # Log-normal noise mean (-1.2 = EDM default)
+  P_std: 1.2                          # Log-normal noise std  (1.2 = EDM default)
+                                      # Try P_mean=-1.5 to -2.0 for climate data (more
+                                      # capacity on low-noise / detail refinement steps)
 
-  # Device
-  device: "auto"               # "cuda", "cpu", or "auto" (auto-detect)
+  # EMA (Exponential Moving Average)
+  ema_decay: 0.9999                   # EMA decay rate (0 = disable). Stabilizes eval metrics
+                                      # by averaging over recent model weights
 
-
-# ============================================================================
-# FINETUNE: ERA5-Land -> Weather Stations
-# ============================================================================
-finetune:
-  # Data
-  patch_size: 96               # Patch size for training (reduced to fit domain)
-  patches_per_image: 32        # Number of random patches per day (increased for large SEA domain)
-  augment: true                # Enable data augmentation
-  use_chelsa: false            # Use CHELSA climate data as additional conditioning (requires download)
-
-  # Train/Test Split (spatial split by weather station)
-  split: true                  # Enable train/test split by station
-  test_fraction: 0.2           # Fraction of stations for test set (20%)
-  split_seed: 42               # Random seed for reproducible split
-
-  # Training
-  epochs: 50                   # Fewer epochs for fine-tuning
-  batch_size: 32               # Smaller batch for station-based training
-  lr: 1e-5                     # Lower learning rate for fine-tuning
-
-  # Model architecture (must match pretrain for weight loading)
-  model_channels: 96           # Increased from 64 for better capacity
-  channel_mult: [1, 2, 2, 4]
-  num_blocks: 2
-  attn_resolutions: [16, 8]
-  dropout: 0.1
-
-  # Checkpointing
-  checkpoint_dir: "checkpoints"
-  pretrained_checkpoint: "checkpoints/daymet_pretrain_best.pt"  # Path to pretrain weights
-  save_interval: 5
+  # Sampling
+  sampler: "heun"                     # Sampling method: "euler" (1st order) or "heun" (2nd order)
+                                      # Heun ~doubles NFE but significantly reduces discretization error
 
   # Evaluation
-  val_interval: 5              # Compute skill scores every N epochs
-  val_samples: 128             # Number of validation samples (increased for sparse variables like prcp)
-  diffusion_steps: 18          # Diffusion steps for sampling during eval
-  num_ensemble: 4              # Number of ensemble members for MAE and CRPS evaluation
+  val_interval: 5                     # Compute skill scores every N epochs (0 = disable)
+  val_samples: 64                     # Number of validation patches per evaluation
+  diffusion_steps: 100                # Diffusion sampling steps during eval
+  num_ensemble: 8                     # Ensemble members for CRPS and MAE metrics
+  test_fraction: 0.05                 # Fraction of days held out for test
 
-  # Device
-  device: "auto"
+  # Checkpoints
+  checkpoint_dir: "checkpoints"       # Directory for saving model checkpoints
+  save_interval: 10                   # Save checkpoint every N epochs
+  device: "auto"                      # Device selection: "cuda", "cpu", or "auto"
 
 
-# ============================================================================
-# NOTES
-# ============================================================================
-#
-# Patch-based Training:
-# - Both coarse and fine patches are 64x64 pixels (reduced to fit current domain size)
-# - The model learns to enhance coarse features to fine details at the same resolution
-# - Random patches are extracted during training for better coverage
-#
-# Data Augmentation:
-# - Random horizontal flip (50% chance)
-# - Random vertical flip (50% chance)
-# - Random 90° rotation (0°, 90°, 180°, 270°)
-# - Applied to both input and target (and mask for finetune)
-#
-# Resolution:
-# - Pretrain: ~1km (DAYMET) from ~9km (ERA5-Land)
-# - Finetune: ~1km (stations) from ~9km (ERA5-Land)
-# - Same downscaling ratio maintained for transfer learning
-#
-# Device Selection:
-# - CUDA: Best performance (recommended)
-# - CPU: Works but slow (~2 min/batch for finetune)
-# - MPS: Not recommended (tensor size limits for large resolutions)
-#
+# ==========================================================================
+# TENSORBOARD
+# ==========================================================================
+tensorboard:
+  enabled: true                       # Auto-launch TensorBoard with training
+  log_dir: "runs"                     # Base dir (pretrain/finetune subdirs auto-created)
+  port: 6006                          # TensorBoard server port
+
+
+# ==========================================================================
+# FINETUNE: ERA5-Land -> Weather Stations
+# ==========================================================================
+finetune:
+  # Data
+  patch_size: 96                      # Spatial patch size in pixels (must match preprocessing)
+  patches_per_image: 512              # Patches sampled per day during preprocessing
+  augment: true                       # Random flips + 90° rotations on input/target/mask
+  use_chelsa: false                   # Add CHELSA climate data as extra conditioning channels
+
+  # Conditioning mode
+  conditioning: "residual"              # "concat", "residual", "cfg", or "residual+cfg"
+  cfg_dropout: 0.1                    # CFG: probability of dropping conditioning during training
+  guidance_scale: 1.5                 # CFG: guidance scale at inference (1.0 = no guidance)
+
+  # Train/test split (spatial, by weather station)
+  split: true                         # Enable spatial train/test split by station location
+  test_fraction: 0.2                  # Fraction of stations held out for testing (20%)
+  split_seed: 42                      # Random seed for reproducible station split
+
+  # Training
+  epochs: 50                          # Total training epochs (fewer than pretrain)
+  batch_size: 16                      # Samples per gradient step (adjust for GPU memory)
+  lr: 1e-5                            # Learning rate (lower than pretrain to preserve features)
+  max_patches_per_epoch: 6400         # Random subset per epoch (0 = use all patches)
+
+  # Architecture (must match pretrain for weight loading)
+  model_channels: 128                 # Base UNet channel count
+  channel_mult: [1, 2, 3, 4]          # Per-resolution channel multipliers (96->48->24->12 px)
+  num_blocks: 3                       # ResNet blocks per resolution level
+  attn_resolutions: [24, 12]          # Spatial sizes where self-attention is applied
+  dropout: 0.05                       # Dropout rate (lower = less regularization)
+  use_fp16: true                      # FP16 precision — halves VRAM usage
+
+  # Diffusion / noise schedule
+  P_mean: -1.5                        # Log-normal noise mean (-1.2 = EDM default)
+  P_std: 1.2                          # Log-normal noise std  (1.2 = EDM default)
+
+  # EMA (Exponential Moving Average)
+  ema_decay: 0.9999                   # EMA decay rate (0 = disable)
+
+  # Sampling
+  sampler: "heun"                     # Sampling method: "euler" or "heun"
+
+  # Checkpoints
+  checkpoint_dir: "checkpoints"       # Directory for saving model checkpoints
+  pretrained_checkpoint: "checkpoints/daymet_pretrain_best.pt"  # Pretrained weights to load
+  save_interval: 5                    # Save checkpoint every N epochs
+
+  # Evaluation
+  val_interval: 5                     # Compute skill scores every N epochs (0 = disable)
+  val_samples: 64                     # Number of validation patches per evaluation
+  diffusion_steps: 100                # Diffusion sampling steps during eval
+  num_ensemble: 8                     # Ensemble members for CRPS and MAE metrics
+
+  device: "auto"                      # Device selection: "cuda", "cpu", or "auto"

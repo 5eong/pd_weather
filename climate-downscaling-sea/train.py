@@ -11,6 +11,8 @@ Usage:
 """
 
 import argparse
+import os
+import signal
 import sys
 import subprocess
 from pathlib import Path
@@ -42,12 +44,10 @@ def build_command(mode: str, config: dict, extra_args: list) -> list:
     # Build command (with unbuffered output for real-time logs)
     cmd = [sys.executable, '-u', script]
 
-    # Add config parameters
+    # Add common parameters
     cmd.extend(['--epochs', str(cfg.get('epochs', 10))])
     cmd.extend(['--batch_size', str(cfg.get('batch_size', 4))])
     cmd.extend(['--lr', str(cfg.get('lr', 1e-4))])
-    cmd.extend(['--patch_size', str(cfg.get('patch_size', 128))])
-    cmd.extend(['--patches_per_image', str(cfg.get('patches_per_image', 1))])
 
     if not cfg.get('augment', True):
         cmd.append('--no_augment')
@@ -57,14 +57,56 @@ def build_command(mode: str, config: dict, extra_args: list) -> list:
 
     cmd.extend(['--checkpoint_dir', cfg.get('checkpoint_dir', 'checkpoints')])
 
+    # Common eval / epoch-limit parameters
+    cmd.extend(['--val_interval', str(cfg.get('val_interval', 5))])
+    cmd.extend(['--val_samples', str(cfg.get('val_samples', 20))])
+    cmd.extend(['--diffusion_steps', str(cfg.get('diffusion_steps', 18))])
+    cmd.extend(['--num_ensemble', str(cfg.get('num_ensemble', 10))])
+
+    max_patches = cfg.get('max_patches_per_epoch', 0)
+    if max_patches > 0:
+        cmd.extend(['--max_patches_per_epoch', str(max_patches)])
+
+    # Model architecture parameters
+    cmd.extend(['--model_channels', str(cfg.get('model_channels', 128))])
+    channel_mult = cfg.get('channel_mult', [1, 2, 2, 4])
+    cmd.extend(['--channel_mult'] + [str(x) for x in channel_mult])
+    cmd.extend(['--num_blocks', str(cfg.get('num_blocks', 2))])
+    attn_res = cfg.get('attn_resolutions', [24, 12])
+    cmd.extend(['--attn_resolutions'] + [str(x) for x in attn_res])
+    cmd.extend(['--dropout', str(cfg.get('dropout', 0.1))])
+    if cfg.get('use_fp16', False):
+        cmd.append('--use_fp16')
+
+    # Noise schedule
+    cmd.extend(['--P_mean', str(cfg.get('P_mean', -1.2))])
+    cmd.extend(['--P_std', str(cfg.get('P_std', 1.2))])
+
+    # EMA
+    cmd.extend(['--ema_decay', str(cfg.get('ema_decay', 0.9999))])
+
+    # Sampler
+    cmd.extend(['--sampler', cfg.get('sampler', 'euler')])
+
+    # Conditioning mode
+    cmd.extend(['--conditioning', cfg.get('conditioning', 'concat')])
+    cmd.extend(['--cfg_dropout', str(cfg.get('cfg_dropout', 0.1))])
+    cmd.extend(['--guidance_scale', str(cfg.get('guidance_scale', 1.5))])
+
+    # TensorBoard log dir
+    tb_cfg = config.get('tensorboard', {})
+    log_base = tb_cfg.get('log_dir', 'runs')
+    log_dir = f"{log_base}/{mode}"
+    cmd.extend(['--log_dir', log_dir])
+
     # Mode-specific parameters
-    if mode == 'finetune':
+    if mode == 'pretrain':
+        cmd.extend(['--test_fraction', str(cfg.get('test_fraction', 0.05))])
+        cmd.extend(['--split_seed', str(cfg.get('split_seed', 42))])
+
+    elif mode == 'finetune':
         if 'pretrained_checkpoint' in cfg:
             cmd.extend(['--checkpoint', cfg['pretrained_checkpoint']])
-        cmd.extend(['--val_interval', str(cfg.get('val_interval', 5))])
-        cmd.extend(['--val_samples', str(cfg.get('val_samples', 20))])
-        cmd.extend(['--diffusion_steps', str(cfg.get('diffusion_steps', 18))])
-        cmd.extend(['--num_ensemble', str(cfg.get('num_ensemble', 10))])
 
         # Train/test split parameters
         if cfg.get('split', False):
@@ -112,6 +154,27 @@ Examples:
     # Build command
     cmd = build_command(args.mode, config, args.extra_args)
 
+    # Start TensorBoard if enabled
+    tb_cfg = config.get('tensorboard', {})
+    tb_process = None
+    if tb_cfg.get('enabled', False):
+        log_dir = Path(tb_cfg.get('log_dir', 'runs'))
+        log_dir.mkdir(parents=True, exist_ok=True)
+        port = tb_cfg.get('port', 6006)
+
+        print(f"Starting TensorBoard on port {port}...")
+        try:
+            tb_process = subprocess.Popen(
+                [sys.executable, '-m', 'tensorboard.main', 'serve',
+                 '--logdir', str(log_dir), '--bind_all', '--port', str(port)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                preexec_fn=os.setpgrp,  # detach from parent process group
+            )
+            print(f"TensorBoard running at http://localhost:{port}")
+        except Exception as e:
+            print(f"WARNING: Failed to start TensorBoard: {e}")
+            print("  Training will continue without TensorBoard.")
+
     # Display command
     print("\n" + "=" * 70)
     print(f"Starting {args.mode.upper()} training")
@@ -128,6 +191,13 @@ Examples:
     except KeyboardInterrupt:
         print("\n\nTraining interrupted by user")
         sys.exit(1)
+    finally:
+        if tb_process is not None:
+            print("Stopping TensorBoard...")
+            try:
+                os.killpg(os.getpgid(tb_process.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
 
 if __name__ == "__main__":

@@ -2,9 +2,8 @@
 """
 ClimateDatasetDaymet: PyTorch Dataset for pre-training with DAYMET targets.
 
-Loads paired ERA5-Land coarse + DAYMET fine data from processed directory.
-Applies normalization from norm_stats.json.
-Returns (coarse_tensor, fine_tensor) pairs.
+Loads pre-extracted patches from patches_{year}.npz (created during preprocessing).
+This avoids loading the full domain into memory and speeds up training.
 """
 
 import json
@@ -19,7 +18,7 @@ from torch.utils.data import Dataset
 SRC_DIR = Path(__file__).parent
 sys.path.insert(0, str(SRC_DIR))
 
-from model_config import DAYMET_VARIABLES, N_CONDITION_CHANNELS, N_OUT_CHANNELS_PRETRAIN, N_STATIC_CHANNELS
+from model_config import DAYMET_VARIABLES, N_OUT_CHANNELS_PRETRAIN, N_STATIC_CHANNELS
 
 DATA_DIR = SRC_DIR.parent / "data"
 PROCESSED_DIR = DATA_DIR / "processed" / "pretrain"
@@ -28,6 +27,9 @@ PROCESSED_DIR = DATA_DIR / "processed" / "pretrain"
 class ClimateDatasetDaymet(Dataset):
     """
     PyTorch Dataset for pre-training with ERA5-Land -> DAYMET.
+
+    Loads patches from patches_{year}.npz created during preprocessing.
+    Memory-efficient patch-based training for large domains.
 
     Returns:
         coarse_tensor: (N_CONDITION_CHANNELS, H, W) - normalized ERA5-Land + static
@@ -39,285 +41,202 @@ class ClimateDatasetDaymet(Dataset):
         data_dir: Path = PROCESSED_DIR,
         norm_stats_path: Path = None,
         year: int = 2023,
-        patch_size: int = None,
-        random_patches: bool = True,
         augment: bool = True,
-        patches_per_image: int = 1,
         use_chelsa: bool = False,
+        train_fraction: float = 1.0,
+        use_train_set: bool = True,
+        random_seed: int = 42,
+        shared_data: dict = None,
     ):
         """
-        Initialize dataset.
+        Initialize dataset from pre-extracted patches.
 
         Args:
             data_dir: Path to processed/pretrain directory
             norm_stats_path: Path to norm_stats.json
             year: Year to load
-            patch_size: If specified, extract random patches of this size
-            random_patches: If True, randomly sample patch locations
             augment: If True, apply random augmentations (flips, rotations)
-            patches_per_image: Number of patches to extract per image (increases dataset size)
-            use_chelsa: If True, load and use CHELSA climate data as additional conditioning
+            use_chelsa: If True, expect CHELSA channels (not currently supported)
+            train_fraction: Fraction of days for training (rest for test)
+            use_train_set: If True, use training days; if False, use test days
+            random_seed: Seed for reproducible train/test split
+            shared_data: Pre-loaded data dict to avoid reading .npz twice
+                         (keys: coarse, fine, static, dates, locations, patch_size, norm_stats)
         """
         self.data_dir = Path(data_dir)
-        self.patch_size = patch_size
-        self.random_patches = random_patches
         self.augment = augment
-        self.patches_per_image = patches_per_image
         self.use_chelsa = use_chelsa
 
-        # Load normalization stats
-        if norm_stats_path is None:
-            norm_stats_path = self.data_dir.parent / "norm_stats.json"
-        with open(norm_stats_path, 'r') as f:
-            self.norm_stats = json.load(f)
+        if use_chelsa:
+            print("\n⚠️  WARNING: CHELSA not yet supported with pre-extracted patches")
+            print("    Disable use_chelsa in train_config.yaml")
 
-        # Load coarse data (regridded ERA5-Land)
-        coarse_file = self.data_dir / f"coarse_{year}.npz"
-        if not coarse_file.exists():
-            raise FileNotFoundError(f"Coarse data not found: {coarse_file}")
+        if shared_data is not None:
+            # Reuse already-loaded arrays (no file I/O)
+            self.coarse = shared_data['coarse']
+            self.fine = shared_data['fine']
+            self.static = shared_data['static']
+            self.dates = shared_data['dates']
+            self.locations = shared_data['locations']
+            self.patch_size = shared_data['patch_size']
+            self.norm_stats = shared_data['norm_stats']
+        else:
+            # Determine coarse source from train_config.yaml
+            import yaml
+            _config_path = SRC_DIR / "train_config.yaml"
+            with open(_config_path, 'r') as f:
+                _cfg = yaml.safe_load(f)
+            coarse_source = _cfg['pretrain'].get('coarse_source', 'era5land')
 
-        coarse_data = np.load(coarse_file)
-        self.coarse = {var: coarse_data[var] for var in DAYMET_VARIABLES}
-        self.dates = coarse_data['dates']
-        self.n_times = len(self.dates)
+            # Load normalization stats (source-specific)
+            if norm_stats_path is None:
+                norm_stats_path = self.data_dir.parent / f"{coarse_source}_norm_stats.json"
+            with open(norm_stats_path, 'r') as f:
+                self.norm_stats = json.load(f)
 
-        # Load fine data (DAYMET)
-        fine_file = self.data_dir / f"fine_{year}.npz"
-        if not fine_file.exists():
-            raise FileNotFoundError(f"Fine data not found: {fine_file}")
+            # Load pre-extracted patches (source-specific filename)
+            patches_file = self.data_dir / f"{coarse_source}_patches_{year}.npz"
+            if not patches_file.exists():
+                raise FileNotFoundError(
+                    f"Patches file not found: {patches_file}\n"
+                    f"Run: cd data && python preprocess.py pretrain  "
+                    f"(with coarse_source: '{coarse_source}' in train_config.yaml)"
+                )
 
-        fine_data = np.load(fine_file)
-        self.fine = {var: fine_data[var] for var in DAYMET_VARIABLES}
+            print(f"Loading patches from: {patches_file}")
+            # Load one array at a time to avoid peak ~45 GB float32 in RAM
+            # Each array: load → normalize → convert to float16 → free float32
+            import gc
+            data = np.load(patches_file, mmap_mode=None)
 
-        # Get spatial dimensions
-        self.height = self.fine[DAYMET_VARIABLES[0]].shape[1]
-        self.width = self.fine[DAYMET_VARIABLES[0]].shape[2]
+            self.dates = data['dates']         # (N,) - day index
+            self.locations = data['locations'] # (N, 3) - (day_idx, top, left)
+            self.patch_size = int(data['patch_size'])
 
-        # Load static variables (geopotential, land-sea mask)
-        self._load_static_vars()
+            # Coarse: load, normalize, convert to float16
+            print("  Loading coarse...")
+            coarse = data['coarse'].copy()     # (N, 5, H, W) float32
+            for i, var in enumerate(DAYMET_VARIABLES):
+                mean = self.norm_stats['coarse'][var]['mean']
+                std = self.norm_stats['coarse'][var]['std']
+                coarse[:, i] = (coarse[:, i] - mean) / (std + 1e-8)
+            self.coarse = coarse.astype(np.float16)
+            del coarse; gc.collect()
 
-        # Load CHELSA data if enabled
-        if self.use_chelsa:
-            self._load_chelsa_vars(year)
+            # Fine: load, normalize, convert to float16
+            print("  Loading fine...")
+            fine = data['fine'].copy()         # (N, 5, H, W) float32
+            for i, var in enumerate(DAYMET_VARIABLES):
+                mean = self.norm_stats['fine'][var]['mean']
+                std = self.norm_stats['fine'][var]['std']
+                fine[:, i] = (fine[:, i] - mean) / (std + 1e-8)
+            self.fine = fine.astype(np.float16)
+            del fine; gc.collect()
 
-        # Effective dataset size with multiple patches per image
-        self.effective_size = self.n_times * self.patches_per_image
+            # Static: load, convert to float16
+            print("  Loading static...")
+            self.static = data['static'].astype(np.float16)  # (N, 4, H, W)
+            del data; gc.collect()
+
+        n_total = self.coarse.shape[0]
+
+        # Filter: keep patches ≥67% land, confirmed by both DAYMET NaN mask and ESA WorldCover.
+        # DAYMET is NaN for ocean/outside-domain; landcover ch3 == 0.0 for ocean/unclassified.
+        ocean_frac_fine = np.isnan(self.fine).any(axis=1).mean(axis=(1, 2))
+        lulc_ocean_frac = (self.static[:, 3].astype(np.float32) == 0.0).mean(axis=(1, 2))
+        base_indices = np.where((ocean_frac_fine < 0.33) & (lulc_ocean_frac < 0.33))[0]
+        n_ocean = n_total - len(base_indices)
+        if n_ocean > 0:
+            print(f"  Excluded {n_ocean}/{n_total} ocean patches ({n_ocean/n_total*100:.1f}%)")
+            print(f"  (DAYMET NaN≥33%: {(ocean_frac_fine >= 0.33).sum()}, "
+                  f"LULC ocean≥33%: {(lulc_ocean_frac >= 0.33).sum()})")
+
+        # Split into train/test by day index (operating only on land patches)
+        if train_fraction < 1.0:
+            rng = np.random.RandomState(random_seed)
+            unique_days = np.unique(self.dates[base_indices])
+            rng.shuffle(unique_days)
+
+            n_train_days = int(len(unique_days) * train_fraction)
+            train_days = set(unique_days[:n_train_days])
+            test_days = set(unique_days[n_train_days:])
+
+            train_indices = [i for i in base_indices if self.dates[i] in train_days]
+            test_indices = [i for i in base_indices if self.dates[i] in test_days]
+
+            if use_train_set:
+                self.indices = train_indices
+                split_name = "train"
+                n_days = len(train_days)
+            else:
+                self.indices = test_indices
+                split_name = "test"
+                n_days = len(test_days)
+        else:
+            self.indices = list(base_indices)
+            split_name = "all"
+            n_days = len(np.unique(self.dates[base_indices]))
+
+        n_patches = len(self.indices)
+
+        print(f"ClimateDatasetDaymet ({split_name}): {n_patches} patches from {n_days} days "
+              f"({n_patches / n_total * 100:.1f}%), "
+              f"patch_size={self.patch_size}x{self.patch_size}")
 
         # Calculate actual channel count
         from model_config import get_channel_counts
-        self.channel_counts = get_channel_counts(use_chelsa=self.use_chelsa)
+        self.channel_counts = get_channel_counts(use_chelsa=False)  # CHELSA not supported yet
 
-        print(f"ClimateDatasetDaymet: {self.n_times} days, "
-              f"{self.patches_per_image} patches/day = {self.effective_size} samples, "
-              f"spatial {self.height}x{self.width}, "
-              f"channels: {self.channel_counts['n_condition_channels']} condition")
+        print(f"  Channels: {self.channel_counts['n_condition_channels']} condition, "
+              f"{N_OUT_CHANNELS_PRETRAIN} target")
 
-        # Report static variables status
-        self._report_static_vars()
-
-    def _load_static_vars(self):
-        """Load and normalize static variables."""
-        era5_dir = DATA_DIR / "era5_pretrain"
-
-        # Track which files were loaded
-        self.static_sources = {}
-
-        # Load geopotential (coarse resolution from ERA5)
-        z_file = era5_dir / "era5_z_static.nc"
-        if z_file.exists():
-            import xarray as xr
-            ds = xr.open_dataset(z_file)
-            z = ds['z'].values.squeeze()  # Remove time dim
-            ds.close()
-            # Normalize
-            z = (z - z.mean()) / (z.std() + 1e-8)
-            self.z_static = z.astype(np.float32)
-            self.static_sources['geopotential'] = 'ERA5'
-        else:
-            # Fallback: zeros
-            self.z_static = np.zeros((5, 5), dtype=np.float32)
-            self.static_sources['geopotential'] = 'zeros (fallback)'
-
-        # Load land-sea mask (coarse resolution from ERA5)
-        lsm_file = era5_dir / "era5_lsm_static.nc"
-        if lsm_file.exists():
-            import xarray as xr
-            ds = xr.open_dataset(lsm_file)
-            lsm = ds['lsm'].values.squeeze()
-            ds.close()
-            self.lsm_static = lsm.astype(np.float32)
-            self.static_sources['land_sea_mask'] = 'ERA5'
-        else:
-            # Fallback: ones (all land)
-            self.lsm_static = np.ones((5, 5), dtype=np.float32)
-            self.static_sources['land_sea_mask'] = 'ones (fallback)'
-
-        # Load 1km elevation (high-resolution DEM)
-        elevation_file = DATA_DIR / "static" / "elevation_1km.npy"
-        if elevation_file.exists():
-            elevation = np.load(elevation_file)
-            # Normalize
-            elevation = (elevation - np.nanmean(elevation)) / (np.nanstd(elevation) + 1e-8)
-            self.elevation_static = elevation.astype(np.float32)
-            self.static_sources['elevation'] = f'Copernicus DEM 1km ({elevation.shape})'
-        else:
-            # Fallback: use geopotential as proxy (will be resized)
-            self.elevation_static = self.z_static.copy()
-            self.static_sources['elevation'] = 'geopotential (fallback)'
-
-        # Load 1km land cover classification
-        landcover_file = DATA_DIR / "static" / "landcover_1km.npy"
-        if landcover_file.exists():
-            landcover = np.load(landcover_file)
-            # Normalize to 0-1 range if needed
-            if landcover.max() > 1.0:
-                landcover = landcover / landcover.max()
-            self.landcover_static = landcover.astype(np.float32)
-            self.static_sources['landcover'] = f'ESA WorldCover 1km ({landcover.shape})'
-        else:
-            # Fallback: use land-sea mask as proxy
-            self.landcover_static = self.lsm_static.copy()
-            self.static_sources['landcover'] = 'land-sea mask (fallback)'
-
-    def _load_chelsa_vars(self, year):
-        """Load CHELSA climate data for additional conditioning."""
-        chelsa_file = DATA_DIR / "processed" / "chelsa" / f"chelsa_pretrain_{year}.npz"
-
-        if not chelsa_file.exists():
-            print(f"\n⚠️  WARNING: CHELSA data not found: {chelsa_file}")
-            print("    Falling back to zeros. Run: cd data && python download_chelsa.py pretrain")
-            # Create fallback zeros
-            self.chelsa = {var: np.zeros((self.n_times, self.height, self.width), dtype=np.float32)
-                          for var in ['tasmin', 'tasmax', 'tas', 'rsds', 'prec', 'ps']}
-            self.chelsa_available = False
-        else:
-            chelsa_data = np.load(chelsa_file)
-            self.chelsa = {var: chelsa_data[var] for var in ['tasmin', 'tasmax', 'tas', 'rsds', 'prec', 'ps']}
-            self.chelsa_available = True
-            print(f"✓ Loaded CHELSA data: {chelsa_file.name}")
-
-    def _report_static_vars(self):
-        """Print status of loaded static variables."""
-        print(f"\nStatic Variables ({N_STATIC_CHANNELS} channels):")
-        for var, source in self.static_sources.items():
-            status = "✓" if "fallback" not in source else "⚠"
-            print(f"  {status} {var:15s}: {source}")
-
-        using_1km = all("fallback" not in s for s in [
-            self.static_sources.get('elevation', ''),
-            self.static_sources.get('landcover', '')
-        ])
-
-        if using_1km:
-            print("  → Using high-resolution 1km static data")
-        else:
-            print("  → Using coarse fallback data (download 1km data for better quality)")
-            print("  → Run: cd data && python download_static_data.py pretrain")
-
-        if self.use_chelsa:
-            chelsa_status = "✓" if self.chelsa_available else "⚠"
-            print(f"\nCHELSA Variables (6 channels): {chelsa_status}")
-            if not self.chelsa_available:
-                print("  → Using zeros (fallback). Run: cd data && python download_chelsa.py pretrain")
+    def get_shared_data(self):
+        """Return loaded data dict so a second dataset can reuse it."""
+        return {
+            'coarse': self.coarse,
+            'fine': self.fine,
+            'static': self.static,
+            'dates': self.dates,
+            'locations': self.locations,
+            'patch_size': self.patch_size,
+            'norm_stats': self.norm_stats,
+        }
 
     def __len__(self):
-        return self.effective_size
+        return len(self.indices)
 
     def __getitem__(self, idx):
         """
-        Get a single sample.
-
-        With patches_per_image > 1, multiple different patches can be extracted
-        from the same day, increasing dataset diversity.
+        Get a single patch.
 
         Returns:
             coarse: (N_CONDITION_CHANNELS, H, W) tensor
             fine: (5, H, W) tensor
         """
-        # Map idx to actual time index
-        time_idx = idx // self.patches_per_image
+        # Map idx to actual patch index
+        patch_idx = self.indices[idx]
 
-        # Stack coarse variables (ERA5-Land)
-        coarse_vars = []
-        for var in DAYMET_VARIABLES:
-            data = self.coarse[var][time_idx]  # (H, W)
-            # Normalize
-            mean = self.norm_stats['coarse'][var]['mean']
-            std = self.norm_stats['coarse'][var]['std']
-            data = (data - mean) / (std + 1e-8)
-            coarse_vars.append(data)
+        # Load pre-extracted patch data
+        coarse = self.coarse[patch_idx].copy()      # (5, H, W)
+        fine = self.fine[patch_idx].copy()          # (5, H, W)
+        static = self.static[patch_idx].copy()      # (4, H, W)
 
-        # Add CHELSA variables if enabled
-        if self.use_chelsa:
-            for var in ['tasmin', 'tasmax', 'tas', 'rsds', 'prec', 'ps']:
-                data = self.chelsa[var][time_idx]  # (H, W)
-                # Simple normalization (mean=0, std=1)
-                data = (data - np.nanmean(data)) / (np.nanstd(data) + 1e-8)
-                coarse_vars.append(data)
+        # Static variables are already normalized during preprocessing
+        # (coarse and fine are pre-normalized at init)
+        # Stack: coarse (5) + static (4) = 9 channels
+        condition = np.concatenate([coarse, static], axis=0)  # (9, H, W)
 
-        # Add static variables (need to resize to match coarse spatial dims)
-        z_resized = self._resize_to_match(self.z_static, coarse_vars[0].shape)
-        lsm_resized = self._resize_to_match(self.lsm_static, coarse_vars[0].shape)
-        elevation_resized = self._resize_to_match(self.elevation_static, coarse_vars[0].shape)
-        landcover_resized = self._resize_to_match(self.landcover_static, coarse_vars[0].shape)
-        coarse_vars.append(z_resized)
-        coarse_vars.append(lsm_resized)
-        coarse_vars.append(elevation_resized)
-        coarse_vars.append(landcover_resized)
+        # Apply augmentation if enabled
+        if self.augment:
+            condition, fine = self._augment(condition, fine)
 
-        coarse = np.stack(coarse_vars, axis=0)  # (9, H, W) or (15, H, W) with CHELSA
+        # Replace NaN with 0 in condition
+        condition = np.nan_to_num(condition, nan=0.0)
 
-        # Stack fine variables
-        fine_vars = []
-        for var in DAYMET_VARIABLES:
-            data = self.fine[var][time_idx]  # (H, W)
-            # Normalize
-            mean = self.norm_stats['fine'][var]['mean']
-            std = self.norm_stats['fine'][var]['std']
-            data = (data - mean) / (std + 1e-8)
-            fine_vars.append(data)
-
-        fine = np.stack(fine_vars, axis=0)  # (5, H, W)
-
-        # Extract patch if specified
-        if self.patch_size is not None:
-            coarse, fine = self._extract_patch(coarse, fine)
-
-        # Apply augmentation
-        coarse, fine = self._augment(coarse, fine)
-
-        # Replace NaN with 0 in coarse (should not affect loss)
-        coarse = np.nan_to_num(coarse, nan=0.0)
-
-        return torch.from_numpy(coarse), torch.from_numpy(fine)
-
-    def _resize_to_match(self, arr, target_shape):
-        """Resize array to match target shape using bilinear interpolation."""
-        from scipy import ndimage
-        zoom_factors = (target_shape[0] / arr.shape[0], target_shape[1] / arr.shape[1])
-        return ndimage.zoom(arr, zoom_factors, order=1)
-
-    def _extract_patch(self, coarse, fine):
-        """Extract random or center patch of exactly patch_size x patch_size."""
-        _, h, w = fine.shape
-
-        # Ensure we don't sample patches that would extend beyond domain boundaries
-        # This prevents non-square patches near edges (critical for rotation augmentation)
-        max_top = max(0, h - self.patch_size)
-        max_left = max(0, w - self.patch_size)
-
-        if self.random_patches:
-            top = np.random.randint(0, max_top + 1) if max_top > 0 else 0
-            left = np.random.randint(0, max_left + 1) if max_left > 0 else 0
-        else:
-            top = max_top // 2
-            left = max_left // 2
-
-        # Extract exactly patch_size x patch_size
-        fine_patch = fine[:, top:top+self.patch_size, left:left+self.patch_size]
-        coarse_patch = coarse[:, top:top+self.patch_size, left:left+self.patch_size]
-
-        return coarse_patch, fine_patch
+        return (
+            torch.from_numpy(condition.astype(np.float32)),
+            torch.from_numpy(fine.astype(np.float32)),
+        )
 
     def _augment(self, coarse, fine):
         """
@@ -328,9 +247,6 @@ class ClimateDatasetDaymet(Dataset):
         - Random vertical flip (50% chance)
         - Random 90° rotation (0°, 90°, 180°, 270°)
         """
-        if not self.augment:
-            return coarse, fine
-
         # Random horizontal flip
         if np.random.rand() > 0.5:
             coarse = np.flip(coarse, axis=2).copy()

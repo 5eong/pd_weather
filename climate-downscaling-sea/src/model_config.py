@@ -182,21 +182,21 @@ N_OUT_CHANNELS_FINETUNE = len(STATION_VARIABLES)  # 4: tmax, tmin, prcp, vp
 # Default to pretrain for backwards compatibility
 N_OUT_CHANNELS = N_OUT_CHANNELS_PRETRAIN
 
-# Coarse input channels: 5 ERA5-Land + 4 static (+ optionally 6 CHELSA)
+# Coarse input channels: 5 ERA5-Land + 6 static (+ optionally 6 CHELSA)
 N_COARSE_CHANNELS = N_OUT_CHANNELS_PRETRAIN  # 5: one coarse equivalent per DAYMET target
-N_STATIC_CHANNELS = len(ERA5_STATIC_VARIABLES)  # 4: z, lsm, elevation, landcover
+N_STATIC_CHANNELS = 6  # z, lsm, elevation, landcover, coast_distance, lapse_rate_residual
 
 # Total input channels for conditioning (defaults include CHELSA for backwards compatibility)
-N_IN_CHANNELS = N_COARSE_CHANNELS + N_CHELSA_CHANNELS + N_STATIC_CHANNELS  # 5 + 6 + 4 = 15
+N_IN_CHANNELS = N_COARSE_CHANNELS + N_CHELSA_CHANNELS + N_STATIC_CHANNELS  # 5 + 6 + 6 = 17
 
 # For UNet without diffusion (condition only)
-N_CONDITION_CHANNELS = N_IN_CHANNELS  # 15 (with CHELSA) or 9 (without CHELSA)
+N_CONDITION_CHANNELS = N_IN_CHANNELS  # 17 (with CHELSA) or 11 (without CHELSA)
 
 # For EDM diffusion model (noisy target + condition)
-# Pretrain: 5 target + 15 condition = 20 (with CHELSA) or 5 + 9 = 14 (without)
-N_IN_CHANNELS_DIFFUSION_PRETRAIN = N_OUT_CHANNELS_PRETRAIN + N_CONDITION_CHANNELS  # 20
-# Finetune: 4 target + 15 condition = 19 (with CHELSA) or 4 + 9 = 13 (without)
-N_IN_CHANNELS_DIFFUSION_FINETUNE = N_OUT_CHANNELS_FINETUNE + N_CONDITION_CHANNELS  # 19
+# Pretrain: 5 target + 17 condition = 22 (with CHELSA) or 5 + 11 = 16 (without)
+N_IN_CHANNELS_DIFFUSION_PRETRAIN = N_OUT_CHANNELS_PRETRAIN + N_CONDITION_CHANNELS  # 22
+# Finetune: 4 target + 17 condition = 21 (with CHELSA) or 4 + 11 = 15 (without)
+N_IN_CHANNELS_DIFFUSION_FINETUNE = N_OUT_CHANNELS_FINETUNE + N_CONDITION_CHANNELS  # 21
 
 # Default for backwards compatibility
 N_IN_CHANNELS_DIFFUSION = N_IN_CHANNELS_DIFFUSION_PRETRAIN
@@ -370,16 +370,18 @@ DERIVATION_FUNCTIONS = {
 # DOMAIN SETTINGS
 # =============================================================================
 
-# Pre-training domain: Pacific Northwest (PNW)
-# Covers Washington, Oregon, Idaho, Montana, British Columbia
-# Complex terrain, maritime to continental climate
+# Pre-training domain: Mexico and Central America
+# Covers Mexico, Guatemala, Belize, Honduras, El Salvador, Nicaragua, Costa Rica, Panama
+# Tropical/subtropical climate — better ERA5-DAYMET tmin alignment than PNW,
+# monsoon precipitation patterns more similar to SEA finetune target,
+# complex terrain (Sierra Madre, volcanic highlands) for rich downscaling signal
 PRETRAIN_DOMAIN = {
-    'name': 'Pacific Northwest',
-    'lat_min': 42.0,
-    'lat_max': 52.0,
-    'lon_min': -125.0,  # Pacific coast
-    'lon_max': -110.0,  # Eastern Montana/Idaho
-    'description': 'Pacific Northwest US and southern British Columbia'
+    'name': 'Mexico and Central America',
+    'lat_min': 7.0,    # Southern Panama
+    'lat_max': 32.7,   # US-Mexico border
+    'lon_min': -118.5, # Baja California
+    'lon_max': -77.0,  # Eastern Panama
+    'description': 'Mexico and Central America (DAYMET V4 coverage)'
 }
 
 # Fine-tuning domain: All of Southeast Asia (SEA)
@@ -411,8 +413,8 @@ FINETUNE_TRAINING_DOMAIN = {
 # TIME PERIODS
 # =============================================================================
 # Using 2023 for DAYMET (latest available year)
-PRETRAIN_YEARS = (2023, 2023)  # Single year for MVP
-FINETUNE_YEARS = (2023, 2023)  # Single year for MVP (matches ERA5 data)
+PRETRAIN_YEARS = (2023, 2023) # (2019, 2025)  # Single year for MVP
+FINETUNE_YEARS = (2023, 2023) # (2019, 2025)  # Single year for MVP (matches ERA5 data)
 
 
 # =============================================================================

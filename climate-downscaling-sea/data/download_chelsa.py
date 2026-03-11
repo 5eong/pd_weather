@@ -38,6 +38,27 @@ sys.path.insert(0, str(SRC_DIR))
 from model_config import PRETRAIN_DOMAIN, FINETUNE_DOMAIN
 
 
+BASE_URL = "https://os.unil.cloud.switch.ch/chelsa02/chelsa/global/daily"
+CHELSA_VARIABLES = ['tasmin', 'tasmax', 'tas', 'rsds', 'prec', 'ps']
+
+
+def generate_chelsa_urls(year):
+    """Generate CHELSA download URLs for all variables and days in a year."""
+    import calendar
+    data = {}
+    for var in CHELSA_VARIABLES:
+        data[var] = {}
+        for month in range(1, 13):
+            n_days = calendar.monthrange(year, month)[1]
+            for day in range(1, n_days + 1):
+                date = datetime(year, month, day)
+                date_str = date.strftime('%Y%m%d')
+                url = (f"{BASE_URL}/{var}/{year}/"
+                       f"CHELSA_{var}_{day:02d}_{month:02d}_{year}_V.2.1.tif")
+                data[var][date_str] = url
+    return data
+
+
 def parse_chelsa_urls(url_file):
     """Parse CHELSA URL file and organize by variable and date."""
     with open(url_file, 'r') as f:
@@ -85,7 +106,7 @@ def download_chelsa_tile(url, output_file):
 
 
 def crop_chelsa_to_domain(tif_file, bounds):
-    """Crop CHELSA global tile to domain bounds."""
+    """Crop CHELSA global tile to domain bounds. Returns (data, transform, nodata)."""
     west, south, east, north = bounds
 
     with rasterio.open(tif_file) as src:
@@ -97,13 +118,17 @@ def crop_chelsa_to_domain(tif_file, bounds):
 
         # Get transform for cropped window
         transform = src.window_transform(window)
+        nodata = src.nodata
 
-        return data, transform
+        return data, transform, nodata
 
 
 def process_chelsa_for_domain(chelsa_data, domain, year, output_dir):
     """
     Download and process CHELSA data for a specific domain.
+
+    Memory-efficient: processes one variable at a time and saves each to a
+    temporary .npy file, so only one (n_days, H, W) array is in memory at once.
 
     Args:
         chelsa_data: Dict of {variable: {date: url}}
@@ -112,8 +137,10 @@ def process_chelsa_for_domain(chelsa_data, domain, year, output_dir):
         output_dir: Where to save processed data
 
     Returns:
-        Dict of {variable: numpy array of shape (n_days, H, W)}
+        Dict of {variable: Path to .npy file}
     """
+    import calendar
+
     print(f"\nProcessing CHELSA for {domain['name']}...")
 
     bounds = (domain['lon_min'], domain['lat_min'],
@@ -122,9 +149,8 @@ def process_chelsa_for_domain(chelsa_data, domain, year, output_dir):
     # Variables to process
     variables = ['tasmin', 'tasmax', 'tas', 'rsds', 'prec', 'ps']
 
-    # Create output arrays
-    n_days = 365  # 2023 is not a leap year
-    output_data = {}
+    # Count days in year
+    n_days = 366 if calendar.isleap(year) else 365
 
     # Get grid size from first file
     start_date = datetime(year, 1, 1)
@@ -133,11 +159,15 @@ def process_chelsa_for_domain(chelsa_data, domain, year, output_dir):
 
     print("Downloading test tile to determine grid size...")
     download_chelsa_tile(test_url, test_file)
-    test_data, test_transform = crop_chelsa_to_domain(test_file, bounds)
+    test_data, test_transform, _ = crop_chelsa_to_domain(test_file, bounds)
     h, w = test_data.shape
     test_file.unlink()
 
     print(f"Domain grid size: {h} × {w} pixels")
+    mem_per_var = n_days * h * w * 4 / (1024**3)
+    print(f"Memory per variable: {mem_per_var:.1f} GiB")
+
+    var_files = {}
 
     for var in variables:
         if var not in chelsa_data:
@@ -169,49 +199,65 @@ def process_chelsa_for_domain(chelsa_data, domain, year, output_dir):
 
             # Crop to domain
             try:
-                data, _ = crop_chelsa_to_domain(cache_file, bounds)
+                data, _, nodata = crop_chelsa_to_domain(cache_file, bounds)
                 data = data.astype(np.float32)
+
+                # Mask nodata values BEFORE unit conversion
+                if nodata is not None:
+                    data[data == nodata] = np.nan
+                # Also mask common fill values (65535 for uint16, -9999, etc.)
+                data[data >= 65535] = np.nan
+                data[data <= -9999] = np.nan
 
                 # Convert units based on variable
                 if var in ['tasmin', 'tasmax', 'tas']:
-                    # Temperature: °C × 10 → °C
-                    data = data / 10.0
-                    data[data < -100] = np.nan
+                    # CHELSA v2.1 temperature: stored as K × 10 (or °C × 10)
+                    # Values > 1000 are likely Kelvin × 10
+                    valid = ~np.isnan(data)
+                    if valid.any() and np.nanmedian(data[valid]) > 1000:
+                        # Kelvin × 10 → °C
+                        data[valid] = data[valid] / 10.0 - 273.15
+                    else:
+                        # °C × 10 → °C
+                        data = data / 10.0
+                    # Sanity check: temperatures outside [-90, 70] °C are invalid
+                    data[(data < -90) | (data > 70)] = np.nan
                 elif var == 'prec':
-                    # Precipitation: kg/m²/day (already in correct units)
-                    data[data < 0] = np.nan
+                    # Precipitation: kg/m²/day
+                    data[(data < 0) | (data > 1000)] = np.nan
                 elif var == 'rsds':
-                    # Shortwave radiation: W/m²
-                    data[data < 0] = np.nan
+                    # Shortwave radiation: W/m² (or J/m²/day)
+                    data[(data < 0) | (data > 50000)] = np.nan
                 elif var == 'ps':
                     # Surface pressure: Pa
-                    data[data < 50000] = np.nan  # Invalid if < 500 hPa
+                    data[(data < 10000) | (data > 120000)] = np.nan
 
                 var_data[day] = data
 
             except Exception as e:
                 print(f"  ERROR processing {date_str}: {e}")
 
-        output_data[var] = var_data
+        # Save to temporary .npy file to free memory
+        npy_path = output_dir / f"{var}_{year}.npy"
+        np.save(npy_path, var_data)
+        var_files[var] = npy_path
 
         # Report statistics
         valid_days = (~np.isnan(var_data[:, 0, 0])).sum()
         print(f"  Processed {valid_days}/{n_days} days")
         if valid_days > 0:
-            valid_data = var_data[~np.isnan(var_data)]
-            if var in ['tasmin', 'tasmax', 'tas']:
-                unit = "°C"
-            elif var == 'prec':
-                unit = "kg/m²/day"
-            elif var == 'rsds':
-                unit = "W/m²"
-            elif var == 'ps':
-                unit = "Pa"
-            else:
-                unit = ""
-            print(f"  Range: {valid_data.min():.1f} to {valid_data.max():.1f} {unit}")
+            valid_mask = ~np.isnan(var_data)
+            if valid_mask.any():
+                vmin = np.nanmin(var_data)
+                vmax = np.nanmax(var_data)
+                unit = {'tasmin': '°C', 'tasmax': '°C', 'tas': '°C',
+                        'prec': 'kg/m²/day', 'rsds': 'W/m²', 'ps': 'Pa'}.get(var, '')
+                print(f"  Range: {vmin:.1f} to {vmax:.1f} {unit}")
 
-    return output_data
+        # Free memory before next variable
+        del var_data
+
+    return var_files
 
 
 def main():
@@ -230,14 +276,15 @@ def main():
     cache_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if not url_file.exists():
-        print(f"ERROR: URL file not found: {url_file}")
-        print("Please ensure envidatS3paths.txt exists in data/cache/chelsa/")
-        sys.exit(1)
+    if url_file.exists():
+        # Parse URLs from file
+        print("Parsing CHELSA URLs from file...")
+        chelsa_data = parse_chelsa_urls(url_file)
+    else:
+        # Generate URLs directly
+        print(f"No URL file found, generating URLs for year {args.year}...")
+        chelsa_data = generate_chelsa_urls(args.year)
 
-    # Parse URLs
-    print("Parsing CHELSA URLs...")
-    chelsa_data = parse_chelsa_urls(url_file)
     print(f"Found {len(chelsa_data)} variables: {list(chelsa_data.keys())}")
     for var in chelsa_data:
         print(f"  {var}: {len(chelsa_data[var])} days")
@@ -257,21 +304,44 @@ def main():
         domain_cache = cache_dir / mode
         domain_cache.mkdir(exist_ok=True)
 
-        processed = process_chelsa_for_domain(
+        var_files = process_chelsa_for_domain(
             chelsa_data, domain, args.year, domain_cache
         )
 
-        # Save processed data
-        output_file = output_dir / f"{output_name}_{args.year}.npz"
+        # Save each variable as a separate compressed .npz to avoid OOM
+        # (loading all 6 vars × 365 × H × W at once would exceed memory)
+        var_output_dir = output_dir / output_name
+        var_output_dir.mkdir(exist_ok=True)
+
+        # Load first variable to get grid dimensions
+        first_var = list(var_files.keys())[0]
+        first_data = np.load(var_files[first_var])
+        _, h, w = first_data.shape
+        del first_data
+
+        # Save coordinates
+        coords_file = var_output_dir / "coords.npz"
         np.savez_compressed(
-            output_file,
-            **processed,
-            lats=np.linspace(domain['lat_max'], domain['lat_min'], processed['tasmin'].shape[1]),
-            lons=np.linspace(domain['lon_min'], domain['lon_max'], processed['tasmin'].shape[2]),
+            coords_file,
+            lats=np.linspace(domain['lat_max'], domain['lat_min'], h),
+            lons=np.linspace(domain['lon_min'], domain['lon_max'], w),
         )
 
-        print(f"\n✓ Saved: {output_file}")
-        print(f"  Size: {output_file.stat().st_size / 1024 / 1024:.1f} MB")
+        # Save each variable individually
+        total_size = 0
+        for var, npy_path in var_files.items():
+            out_path = var_output_dir / f"{var}.npz"
+            print(f"  Compressing {var}...")
+            data = np.load(npy_path)
+            np.savez_compressed(out_path, data=data)
+            del data
+            npy_path.unlink()  # Free disk space immediately
+            fsize = out_path.stat().st_size / (1024 * 1024)
+            total_size += fsize
+            print(f"    → {out_path.name}: {fsize:.1f} MB")
+
+        print(f"\n✓ Saved to: {var_output_dir}/")
+        print(f"  Total size: {total_size:.1f} MB")
 
     print(f"\n{'='*70}")
     print("DONE! CHELSA data saved to data/processed/chelsa/")

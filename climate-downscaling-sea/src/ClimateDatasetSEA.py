@@ -99,12 +99,31 @@ class ClimateDatasetSEA(Dataset):
         self.grid_cell_ids = data['grid_cell_ids']  # (N,) - grid cell ID for spatial blocking
         self.patch_size = int(data['patch_size'])
 
+        # Pre-normalize coarse and target arrays once (avoids per-item work in __getitem__)
+        for i, var in enumerate(STATION_VARIABLES):
+            mean = self.norm_stats['coarse'][var]['mean']
+            std = self.norm_stats['coarse'][var]['std']
+            self.coarse[:, i] = (self.coarse[:, i] - mean) / (std + 1e-8)
+
+        for i, var in enumerate(STATION_VARIABLES):
+            mean = self.norm_stats['fine'][var]['mean']
+            std = self.norm_stats['fine'][var]['std']
+            self.target[:, i] = (self.target[:, i] - mean) / (std + 1e-8)
+
         n_total = self.coarse.shape[0]
+
+        # Filter: keep patches ≥67% land per ESA WorldCover landcover ch3.
+        # (No DAYMET NaN available for SEA — LULC is the sole ocean indicator.)
+        lulc_ocean_frac = (self.static[:, 3] == 0.0).mean(axis=(1, 2))
+        land_indices = np.where(lulc_ocean_frac < 0.33)[0]
+        n_ocean = n_total - len(land_indices)
+        if n_ocean > 0:
+            print(f"  Excluded {n_ocean}/{n_total} ocean patches ({n_ocean/n_total*100:.1f}%)")
 
         # Split into train/val by grid cell ID to prevent data leakage
         # (ensures same station never appears in both train and val)
         np.random.seed(random_seed)
-        unique_cells = np.unique(self.grid_cell_ids)
+        unique_cells = np.unique(self.grid_cell_ids[land_indices])
         np.random.shuffle(unique_cells)
 
         n_train_cells = int(len(unique_cells) * train_fraction)
@@ -112,8 +131,8 @@ class ClimateDatasetSEA(Dataset):
         val_cells = set(unique_cells[n_train_cells:])
 
         # Assign patches to train or val based on their grid cell ID
-        train_indices = [i for i in range(n_total) if self.grid_cell_ids[i] in train_cells]
-        val_indices = [i for i in range(n_total) if self.grid_cell_ids[i] in val_cells]
+        train_indices = [i for i in land_indices if self.grid_cell_ids[i] in train_cells]
+        val_indices = [i for i in land_indices if self.grid_cell_ids[i] in val_cells]
 
         if use_train_set:
             self.indices = train_indices
@@ -163,21 +182,8 @@ class ClimateDatasetSEA(Dataset):
         mask = self.mask[patch_idx].copy()          # (H, W)
         static = self.static[patch_idx].copy()      # (4, H, W)
 
-        # Normalize coarse variables (tmax, tmin, prcp, vp, srad)
-        for i, var in enumerate(STATION_VARIABLES):
-            mean = self.norm_stats['coarse'][var]['mean']
-            std = self.norm_stats['coarse'][var]['std']
-            coarse[i] = (coarse[i] - mean) / (std + 1e-8)
-
-        # srad placeholder (index 4) - already zeros, no normalization needed
-
-        # Normalize target variables (tmax, tmin, prcp, vp)
-        for i, var in enumerate(STATION_VARIABLES):
-            mean = self.norm_stats['fine'][var]['mean']
-            std = self.norm_stats['fine'][var]['std']
-            target[i] = (target[i] - mean) / (std + 1e-8)
-
         # Static variables are already normalized during preprocessing
+        # (coarse and target are pre-normalized at init)
         # Stack: coarse (5) + static (4) = 9 channels
         condition = np.concatenate([coarse, static], axis=0)  # (9, H, W)
 

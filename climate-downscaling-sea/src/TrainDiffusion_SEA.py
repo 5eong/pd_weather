@@ -10,11 +10,13 @@ Includes skill score metric comparing model to ERA5-Land baseline.
 
 import argparse
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, RandomSampler
+from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 # Add ClimateDiffuse to path
@@ -33,19 +35,72 @@ from ClimateDatasetSEA import ClimateDatasetSEA
 import Network
 
 
+# =============================================================================
+# EMA (Exponential Moving Average)
+# =============================================================================
+class EMA:
+    """Exponential Moving Average of model parameters for stable evaluation."""
+
+    def __init__(self, model, decay=0.9999):
+        self.decay = decay
+        self.shadow = {name: p.clone().detach()
+                       for name, p in model.named_parameters() if p.requires_grad}
+
+    def update(self, model):
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if p.requires_grad and name in self.shadow:
+                    self.shadow[name].mul_(self.decay).add_(p.data, alpha=1 - self.decay)
+
+    def apply(self, model):
+        """Swap model params with EMA params. Call restore() after eval."""
+        self.backup = {name: p.data.clone()
+                       for name, p in model.named_parameters()
+                       if p.requires_grad and name in self.shadow}
+        for name, p in model.named_parameters():
+            if p.requires_grad and name in self.shadow:
+                p.data.copy_(self.shadow[name])
+
+    def restore(self, model):
+        """Restore original model params after eval."""
+        for name, p in model.named_parameters():
+            if p.requires_grad and name in self.backup:
+                p.data.copy_(self.backup[name])
+        self.backup = {}
+
+    def state_dict(self):
+        return {name: p.clone() for name, p in self.shadow.items()}
+
+    def load_state_dict(self, state_dict):
+        self.shadow = {name: p.clone() for name, p in state_dict.items()}
+
+
+# =============================================================================
+# Sigma bucket boundaries for stratified loss logging
+# =============================================================================
+SIGMA_BUCKETS = [
+    ('sigma<0.01', 0.0, 0.01),
+    ('sigma_0.01-0.1', 0.01, 0.1),
+    ('sigma_0.1-1', 0.1, 1.0),
+    ('sigma_1-10', 1.0, 10.0),
+    ('sigma>10', 10.0, float('inf')),
+]
+
+
 class EDMLossMasked:
     """
-    EDM loss function with spatial masking.
+    EDM loss function with spatial masking and optional CFG dropout.
 
     Only computes loss at pixels where mask == True.
     This is critical for station-based fine-tuning where we only have
     observations at sparse station locations.
     """
 
-    def __init__(self, P_mean=-1.2, P_std=1.2, sigma_data=1.0):
+    def __init__(self, P_mean=-1.2, P_std=1.2, sigma_data=1.0, cfg_dropout=0.0):
         self.P_mean = P_mean
         self.P_std = P_std
         self.sigma_data = sigma_data
+        self.cfg_dropout = cfg_dropout
 
     def __call__(self, net, images, conditional_img, mask, labels=None):
         """
@@ -57,7 +112,8 @@ class EDMLossMasked:
             labels: Optional class labels
 
         Returns:
-            Scalar loss value (mean over valid pixels only)
+            loss: Scalar loss value (mean over valid pixels only)
+            sigma: (B, 1, 1, 1) noise levels used (for stratified logging)
         """
         B = images.shape[0]
 
@@ -73,6 +129,11 @@ class EDMLossMasked:
         # Add noise to images
         n = torch.randn_like(images) * sigma
         noisy_images = images + n
+
+        # CFG: randomly drop conditioning for some samples
+        if self.cfg_dropout > 0 and conditional_img is not None:
+            drop_mask = (torch.rand(B, 1, 1, 1, device=images.device) < self.cfg_dropout).float()
+            conditional_img = conditional_img * (1.0 - drop_mask)
 
         # Model prediction
         D_yn = net(noisy_images, sigma, conditional_img, labels)
@@ -94,7 +155,7 @@ class EDMLossMasked:
             # Fallback: no valid pixels (shouldn't happen in practice)
             loss = pixel_loss.mean()
 
-        return loss
+        return loss, sigma
 
 
 def compute_masked_rmse(pred, target, mask):
@@ -258,50 +319,98 @@ def compute_masked_crps(ensemble, target, mask):
 
 
 @torch.no_grad()
-def edm_sampler(net, condition_img, num_steps=18, sigma_min=0.002, sigma_max=80, rho=7, device='cuda'):
-    """
-    Simple EDM sampler for generating predictions.
-
-    Args:
-        net: EDMPrecond model
-        condition_img: Conditioning image (B, C_cond, H, W)
-        num_steps: Number of diffusion steps
-        sigma_min, sigma_max, rho: EDM schedule parameters
-        device: Device to use
-
-    Returns:
-        samples: Generated samples (B, C_out, H, W)
-    """
+def edm_sampler(net, condition_img, num_steps=18, sigma_min=0.002, sigma_max=80, rho=7,
+                device='cuda', generator=None, guidance_scale=1.0):
+    """Simple EDM sampler with optional classifier-free guidance."""
     B = condition_img.shape[0]
-    C_out = net.out_channels  # Output channels
+    C_out = net.out_channels
     H, W = condition_img.shape[2], condition_img.shape[3]
+    use_cfg = guidance_scale > 1.0
 
-    # Noise schedule
     step_indices = torch.arange(num_steps, device=device)
     t_steps = (sigma_max ** (1/rho) + step_indices / (num_steps-1) *
                (sigma_min ** (1/rho) - sigma_max ** (1/rho))) ** rho
-    t_steps = torch.cat([t_steps, torch.zeros_like(t_steps[:1])])  # t_N = 0
+    t_steps = torch.cat([t_steps, torch.zeros_like(t_steps[:1])])
 
-    # Initialize with pure noise
-    x_next = torch.randn(B, C_out, H, W, device=device) * t_steps[0]
+    x_next = torch.randn(B, C_out, H, W, device=device, generator=generator) * t_steps[0]
 
-    # Euler steps
     for i, (t_cur, t_next) in enumerate(zip(t_steps[:-1], t_steps[1:])):
         x_cur = x_next
-
-        # Evaluate model
         t_cur_batch = t_cur.expand(B)
-        denoised = net(x_cur, t_cur_batch, condition_img, None)
 
-        # Euler step
+        if use_cfg:
+            denoised_cond = net(x_cur, t_cur_batch, condition_img, None)
+            denoised_uncond = net(x_cur, t_cur_batch, torch.zeros_like(condition_img), None)
+            denoised = denoised_uncond + guidance_scale * (denoised_cond - denoised_uncond)
+        else:
+            denoised = net(x_cur, t_cur_batch, condition_img, None)
+
         d_cur = (x_cur - denoised) / t_cur
         x_next = x_cur + (t_next - t_cur) * d_cur
 
     return x_next
 
 
+def _cfg_denoise(net, x, t_batch, condition_img, guidance_scale):
+    """Helper: apply classifier-free guidance to a denoising step."""
+    if guidance_scale > 1.0:
+        denoised_cond = net(x, t_batch, condition_img, None)
+        denoised_uncond = net(x, t_batch, torch.zeros_like(condition_img), None)
+        return denoised_uncond + guidance_scale * (denoised_cond - denoised_uncond)
+    return net(x, t_batch, condition_img, None)
+
+
 @torch.no_grad()
-def compute_skill_scores(model, val_loader, device, num_samples=20, diffusion_steps=18, num_ensemble=10):
+def edm_sampler_heun(net, condition_img, num_steps=18, sigma_min=0.002, sigma_max=80,
+                     rho=7, device='cuda', generator=None, S_churn=0, S_min=0,
+                     S_max=float('inf'), S_noise=1, guidance_scale=1.0):
+    """2nd-order Heun sampler from Karras et al. (EDM) with optional CFG.
+
+    Produces higher quality samples per step than Euler by using a corrector
+    step. Roughly doubles NFE but significantly reduces discretization error.
+    """
+    B = condition_img.shape[0]
+    C_out = net.out_channels
+    H, W = condition_img.shape[2], condition_img.shape[3]
+
+    step_indices = torch.arange(num_steps, device=device)
+    t_steps = (sigma_max ** (1/rho) + step_indices / (num_steps-1) *
+               (sigma_min ** (1/rho) - sigma_max ** (1/rho))) ** rho
+    t_steps = torch.cat([t_steps, torch.zeros_like(t_steps[:1])])
+
+    x_next = torch.randn(B, C_out, H, W, device=device, generator=generator) * t_steps[0]
+
+    for i, (t_cur, t_next) in enumerate(zip(t_steps[:-1], t_steps[1:])):
+        x_cur = x_next
+
+        # Optionally increase noise (stochastic sampler)
+        gamma = min(S_churn / num_steps, 2**0.5 - 1) if S_min <= t_cur <= S_max else 0
+        t_hat = t_cur + gamma * t_cur
+        if gamma > 0:
+            eps = torch.randn_like(x_cur) * S_noise
+            x_cur = x_cur + (t_hat**2 - t_cur**2).sqrt() * eps
+
+        # Euler step (with optional CFG)
+        t_hat_batch = t_hat.expand(B) if gamma > 0 else t_cur.expand(B)
+        denoised = _cfg_denoise(net, x_cur, t_hat_batch, condition_img, guidance_scale)
+        d_cur = (x_cur - denoised) / (t_hat if gamma > 0 else t_cur)
+        x_next = x_cur + (t_next - (t_hat if gamma > 0 else t_cur)) * d_cur
+
+        # Heun correction (2nd order) — skip for last step
+        if i < num_steps - 1 and t_next > 0:
+            t_next_batch = t_next.expand(B)
+            denoised_next = _cfg_denoise(net, x_next, t_next_batch, condition_img, guidance_scale)
+            d_next = (x_next - denoised_next) / t_next
+            d_avg = (d_cur + d_next) / 2
+            x_next = x_cur + (t_next - (t_hat if gamma > 0 else t_cur)) * d_avg
+
+    return x_next
+
+
+@torch.no_grad()
+def compute_skill_scores(model, val_loader, device, num_samples=20, diffusion_steps=18,
+                         num_ensemble=10, sampler='euler', use_residual=False,
+                         guidance_scale=1.0):
     """
     Compute skill scores comparing model predictions to ERA5-Land baseline.
     Uses ensemble predictions for MAE and CRPS metrics.
@@ -334,73 +443,94 @@ def compute_skill_scores(model, val_loader, device, num_samples=20, diffusion_st
     all_model_crps = {var: [] for var in STATION_VARIABLES}
     sample_counts = {var: 0 for var in STATION_VARIABLES}
 
+    # Use fixed seed for reproducible eval across epochs
+    eval_rng = torch.Generator(device=device)
+    eval_rng.manual_seed(12345)
+
+    # Total work units: each batch generates num_ensemble samples
+    batch_size = val_loader.batch_size or 1
+    n_batches = min((num_samples + batch_size - 1) // batch_size, len(val_loader))
+    total_work = n_batches * num_ensemble
+
     sample_count = 0
-    for batch_idx, (coarse, target, mask) in enumerate(val_loader):
-        if sample_count >= num_samples:
-            break
+    with tqdm(total=total_work, desc="Eval", unit="sample", leave=False) as eval_pbar:
+        for batch_idx, (coarse, target, mask) in enumerate(val_loader):
+            if sample_count >= num_samples:
+                break
 
-        coarse = coarse.to(device)
-        target = target.to(device)
-        mask = mask.to(device)
+            coarse = coarse.to(device)
+            target = target.to(device)
+            mask = mask.to(device)
 
-        B = coarse.shape[0]
-        sample_count += B
+            B = coarse.shape[0]
+            sample_count += B
 
-        # Generate ensemble predictions via diffusion sampling
-        ensemble_preds = []
-        for _ in range(num_ensemble):
-            pred = edm_sampler(model, coarse, num_steps=diffusion_steps, device=device)
-            ensemble_preds.append(pred)
-        ensemble_preds = torch.stack(ensemble_preds, dim=0)  # (num_ensemble, B, C, H, W)
+            # Generate ensemble predictions via diffusion sampling (fixed seed)
+            sample_fn = edm_sampler_heun if sampler == 'heun' else edm_sampler
+            ensemble_preds = []
+            for ens_idx in range(num_ensemble):
+                pred = sample_fn(model, coarse, num_steps=diffusion_steps,
+                                 device=device, generator=eval_rng,
+                                 guidance_scale=guidance_scale)
+                ensemble_preds.append(pred)
+                eval_pbar.update(1)
+                eval_pbar.set_postfix(batch=f"{batch_idx+1}/{n_batches}",
+                                      ens=f"{ens_idx+1}/{num_ensemble}")
+            ensemble_preds = torch.stack(ensemble_preds, dim=0)  # (num_ensemble, B, C, H, W)
 
-        # Ensemble mean for deterministic metrics
-        pred_mean = ensemble_preds.mean(dim=0)  # (B, C, H, W)
+            # ERA5-Land baseline: first 4 channels of coarse input
+            # These correspond to tmax, tmin, prcp, vp
+            n_vars = len(STATION_VARIABLES)
+            baseline = coarse[:, :n_vars, :, :]
 
-        # ERA5-Land baseline: first 4 channels of coarse input
-        # These correspond to tmax, tmin, prcp, vp
-        baseline = coarse[:, :4, :, :]
+            # Residual mode: add baseline back to get final predictions
+            if use_residual:
+                ensemble_preds = ensemble_preds + baseline.unsqueeze(0)
 
-        # Compute metrics per variable
-        for b in range(B):
-            mask_b = mask[b] if mask.ndim == 3 else mask
+            # Ensemble mean for deterministic metrics
+            pred_mean = ensemble_preds.mean(dim=0)  # (B, C, H, W)
 
-            # Model RMSE (using ensemble mean)
-            model_rmse_per_var, _ = compute_masked_rmse(
-                pred_mean[b], target[b], mask_b
-            )
+            # Compute metrics per variable
+            for b in range(B):
+                mask_b = mask[b] if mask.ndim == 3 else mask
 
-            # Model MAE (using ensemble mean)
-            model_mae_per_var, _ = compute_masked_mae(
-                pred_mean[b], target[b], mask_b
-            )
+                # Model RMSE (using ensemble mean)
+                model_rmse_per_var, _ = compute_masked_rmse(
+                    pred_mean[b], target[b], mask_b
+                )
 
-            # Baseline RMSE
-            baseline_rmse_per_var, _ = compute_masked_rmse(
-                baseline[b], target[b], mask_b
-            )
+                # Model MAE (using ensemble mean)
+                model_mae_per_var, _ = compute_masked_mae(
+                    pred_mean[b], target[b], mask_b
+                )
 
-            # Baseline MAE
-            baseline_mae_per_var, _ = compute_masked_mae(
-                baseline[b], target[b], mask_b
-            )
+                # Baseline RMSE
+                baseline_rmse_per_var, _ = compute_masked_rmse(
+                    baseline[b], target[b], mask_b
+                )
 
-            # Model CRPS (using full ensemble)
-            model_crps_per_var = compute_masked_crps(
-                ensemble_preds[:, b], target[b], mask_b
-            )
+                # Baseline MAE
+                baseline_mae_per_var, _ = compute_masked_mae(
+                    baseline[b], target[b], mask_b
+                )
 
-            for i, var in enumerate(STATION_VARIABLES):
-                if not np.isnan(model_rmse_per_var[i]):
-                    all_model_rmse[var].append(model_rmse_per_var[i])
-                    sample_counts[var] += 1
-                if not np.isnan(baseline_rmse_per_var[i]):
-                    all_baseline_rmse[var].append(baseline_rmse_per_var[i])
-                if not np.isnan(model_mae_per_var[i]):
-                    all_model_mae[var].append(model_mae_per_var[i])
-                if not np.isnan(baseline_mae_per_var[i]):
-                    all_baseline_mae[var].append(baseline_mae_per_var[i])
-                if not np.isnan(model_crps_per_var[i]):
-                    all_model_crps[var].append(model_crps_per_var[i])
+                # Model CRPS (using full ensemble)
+                model_crps_per_var = compute_masked_crps(
+                    ensemble_preds[:, b], target[b], mask_b
+                )
+
+                for i, var in enumerate(STATION_VARIABLES):
+                    if not np.isnan(model_rmse_per_var[i]):
+                        all_model_rmse[var].append(model_rmse_per_var[i])
+                        sample_counts[var] += 1
+                    if not np.isnan(baseline_rmse_per_var[i]):
+                        all_baseline_rmse[var].append(baseline_rmse_per_var[i])
+                    if not np.isnan(model_mae_per_var[i]):
+                        all_model_mae[var].append(model_mae_per_var[i])
+                    if not np.isnan(baseline_mae_per_var[i]):
+                        all_baseline_mae[var].append(baseline_mae_per_var[i])
+                    if not np.isnan(model_crps_per_var[i]):
+                        all_model_crps[var].append(model_crps_per_var[i])
 
     # Compute skill scores
     skill_scores = {}
@@ -524,16 +654,25 @@ def print_skill_scores(skill_scores, overall_skill, overall_model, overall_basel
     print(f"  {'='*sep_width}\n")
 
 
-def training_step(model, loss_fn, optimizer, data_loader, scaler, epoch, device="cuda"):
-    """Single training epoch with masked loss."""
+def training_step(model, loss_fn, optimizer, data_loader, scaler, epoch, device="cuda",
+                  ema=None, use_residual=False):
+    """Single training epoch with masked loss and stratified logging."""
     model.train()
+    n_vars = len(STATION_VARIABLES)
     epoch_losses = []
+    # Stratified loss accumulators: {bucket_name: [losses]}
+    bucket_losses = {name: [] for name, _, _ in SIGMA_BUCKETS}
 
     with tqdm(total=len(data_loader), desc=f"Epoch {epoch}") as pbar:
         for batch_idx, (coarse, target, mask) in enumerate(data_loader):
             coarse = coarse.to(device)
             target = target.to(device)
             mask = mask.to(device)
+
+            # Residual mode: target = fine - coarse baseline
+            if use_residual:
+                baseline = coarse[:, :n_vars, :, :]
+                target = target - baseline
 
             # Replace NaN in target with 0 for stability
             target_clean = torch.nan_to_num(target, nan=0.0)
@@ -542,11 +681,19 @@ def training_step(model, loss_fn, optimizer, data_loader, scaler, epoch, device=
             use_amp = device == 'cuda' and scaler is not None
             if use_amp:
                 with torch.amp.autocast('cuda'):
-                    loss = loss_fn(net=model, images=target_clean,
-                                   conditional_img=coarse, mask=mask)
+                    loss, sigma = loss_fn(net=model, images=target_clean,
+                                          conditional_img=coarse, mask=mask)
             else:
-                loss = loss_fn(net=model, images=target_clean,
-                               conditional_img=coarse, mask=mask)
+                loss, sigma = loss_fn(net=model, images=target_clean,
+                                      conditional_img=coarse, mask=mask)
+
+            # Track per-sigma-bucket losses (detached, for logging only)
+            with torch.no_grad():
+                sigma_flat = sigma.squeeze()  # (B,)
+                for bname, lo, hi in SIGMA_BUCKETS:
+                    mask_b = (sigma_flat >= lo) & (sigma_flat < hi)
+                    if mask_b.any():
+                        bucket_losses[bname].append(loss.item())
 
             # Backward pass
             optimizer.zero_grad()
@@ -558,11 +705,21 @@ def training_step(model, loss_fn, optimizer, data_loader, scaler, epoch, device=
                 loss.backward()
                 optimizer.step()
 
+            # Update EMA
+            if ema is not None:
+                ema.update(model)
+
             epoch_losses.append(loss.item())
             pbar.update(1)
             pbar.set_postfix(loss=f"{loss.item():.4f}")
 
-    return np.mean(epoch_losses)
+    # Aggregate bucket losses
+    bucket_means = {}
+    for bname, _, _ in SIGMA_BUCKETS:
+        if bucket_losses[bname]:
+            bucket_means[bname] = np.mean(bucket_losses[bname])
+
+    return np.mean(epoch_losses), bucket_means
 
 
 def load_pretrained_weights(model, checkpoint_path, device='cpu', strict=False):
@@ -621,12 +778,12 @@ def test_masked_loss_difference(model, dataset, device):
 
     # Loss with real (sparse) mask
     with torch.no_grad():
-        loss_sparse = loss_fn(model, target_clean, coarse, mask)
+        loss_sparse, _ = loss_fn(model, target_clean, coarse, mask)
 
     # Loss with all-True mask
     all_true_mask = torch.ones_like(mask, dtype=torch.bool)
     with torch.no_grad():
-        loss_full = loss_fn(model, target_clean, coarse, all_true_mask)
+        loss_full, _ = loss_fn(model, target_clean, coarse, all_true_mask)
 
     print(f"  Loss with real mask: {loss_sparse.item():.4f}")
     print(f"  Loss with all-True mask: {loss_full.item():.4f}")
@@ -674,6 +831,42 @@ def main():
                        help="Fraction of stations for test set (default: 0.2)")
     parser.add_argument("--split_seed", type=int, default=42,
                        help="Random seed for train/test split (default: 42)")
+    parser.add_argument("--max_patches_per_epoch", type=int, default=0,
+                       help="Limit patches per epoch (0 = use all)")
+    parser.add_argument("--log_dir", type=str, default="runs/finetune",
+                       help="TensorBoard log directory")
+    # Model architecture args
+    parser.add_argument("--model_channels", type=int, default=128,
+                       help="Base channel count in UNet")
+    parser.add_argument("--channel_mult", type=int, nargs='+', default=[1, 2, 2, 4],
+                       help="Channel multipliers per resolution")
+    parser.add_argument("--num_blocks", type=int, default=2,
+                       help="Number of ResNet blocks per resolution")
+    parser.add_argument("--attn_resolutions", type=int, nargs='+', default=[24, 12],
+                       help="Resolutions to apply self-attention")
+    parser.add_argument("--dropout", type=float, default=0.1,
+                       help="Dropout rate")
+    parser.add_argument("--use_fp16", action="store_true",
+                       help="Use FP16 precision in model (saves VRAM)")
+    # Noise schedule args
+    parser.add_argument("--P_mean", type=float, default=-1.2,
+                       help="Log-normal noise mean (default: -1.2, try -1.5 to -2.0 for climate)")
+    parser.add_argument("--P_std", type=float, default=1.2,
+                       help="Log-normal noise std (default: 1.2)")
+    # EMA args
+    parser.add_argument("--ema_decay", type=float, default=0.9999,
+                       help="EMA decay rate (0 to disable, default: 0.9999)")
+    # Sampler args
+    parser.add_argument("--sampler", type=str, default="euler", choices=["euler", "heun"],
+                       help="Sampling method: euler (1st order) or heun (2nd order)")
+    # Conditioning mode args
+    parser.add_argument("--conditioning", type=str, default="concat",
+                       choices=["concat", "residual", "cfg", "residual+cfg"],
+                       help="Conditioning mode: concat, residual, cfg, or residual+cfg")
+    parser.add_argument("--cfg_dropout", type=float, default=0.1,
+                       help="CFG conditioning dropout probability (default: 0.1)")
+    parser.add_argument("--guidance_scale", type=float, default=1.5,
+                       help="CFG guidance scale at inference (default: 1.5, 1.0=no guidance)")
 
     args = parser.parse_args()
 
@@ -736,11 +929,24 @@ def main():
     print(f"Target channels: {target_sample.shape[0]}")
     print(f"Station pixels in patch: {mask_sample.sum().item()}")
 
-    # Create dataloaders
-    dataloader = DataLoader(
-        dataset, batch_size=args.batch_size, shuffle=True, num_workers=0
+    # Create dataloaders (with optional epoch size limit)
+    if args.max_patches_per_epoch > 0 and args.max_patches_per_epoch < len(dataset):
+        n_samples = args.max_patches_per_epoch
+        train_sampler = RandomSampler(dataset, replacement=False, num_samples=n_samples)
+        print(f"Limiting to {n_samples} patches/epoch (of {len(dataset)} total)")
+        dataloader = DataLoader(
+            dataset, batch_size=args.batch_size, sampler=train_sampler,
+            num_workers=12, pin_memory=True, persistent_workers=True,
+        )
+    else:
+        dataloader = DataLoader(
+            dataset, batch_size=args.batch_size, shuffle=True,
+            num_workers=12, pin_memory=True, persistent_workers=True,
+        )
+    val_loader = DataLoader(
+        val_dataset_full, batch_size=args.batch_size, shuffle=True,
+        num_workers=12, pin_memory=True, persistent_workers=True,
     )
-    val_loader = DataLoader(val_dataset_full, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     # Create model
     print("\n--- Creating Model ---")
@@ -754,16 +960,24 @@ def main():
     print(f"  - Condition channels: {n_condition}")
     print(f"  - CHELSA enabled: {args.use_chelsa}")
 
+    print(f"  - model_channels: {args.model_channels}")
+    print(f"  - channel_mult: {args.channel_mult}")
+    print(f"  - num_blocks: {args.num_blocks}")
+    print(f"  - attn_resolutions: {args.attn_resolutions}")
+    print(f"  - dropout: {args.dropout}")
+    print(f"  - use_fp16: {args.use_fp16}")
+
     model = Network.EDMPrecond(
         img_resolution=img_resolution,
         in_channels=in_channels,
         out_channels=out_channels,
         label_dim=0,
-        model_channels=64,
-        channel_mult=[1, 2, 2, 4],
-        num_blocks=2,
-        attn_resolutions=[16, 8],
-        dropout=0.1,
+        use_fp16=args.use_fp16,
+        model_channels=args.model_channels,
+        channel_mult=args.channel_mult,
+        num_blocks=args.num_blocks,
+        attn_resolutions=args.attn_resolutions,
+        dropout=args.dropout,
     )
     model.to(device)
 
@@ -781,7 +995,40 @@ def main():
     # Setup training
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     scaler = torch.amp.GradScaler('cuda') if device == 'cuda' else None
-    loss_fn = EDMLossMasked()
+    # Parse conditioning mode
+    use_residual = args.conditioning in ('residual', 'residual+cfg')
+    use_cfg = args.conditioning in ('cfg', 'residual+cfg')
+    cfg_dropout = args.cfg_dropout if use_cfg else 0.0
+    guidance_scale = args.guidance_scale if use_cfg else 1.0
+
+    loss_fn = EDMLossMasked(P_mean=args.P_mean, P_std=args.P_std, cfg_dropout=cfg_dropout)
+
+    print(f"\n--- Conditioning ---")
+    print(f"Mode: {args.conditioning}")
+    if use_residual:
+        print(f"  Residual prediction: model learns fine - coarse")
+    if use_cfg:
+        print(f"  CFG dropout: {cfg_dropout}")
+        print(f"  Guidance scale (inference): {guidance_scale}")
+
+    # EMA
+    ema = None
+    if args.ema_decay > 0:
+        ema = EMA(model, decay=args.ema_decay)
+        print(f"EMA enabled: decay={args.ema_decay}")
+
+    # Print noise schedule info
+    print(f"\n--- Noise Schedule ---")
+    print(f"P_mean: {args.P_mean}, P_std: {args.P_std}")
+    median_sigma = np.exp(args.P_mean)
+    print(f"Median sigma: {median_sigma:.4f}")
+    print(f"Sampler: {args.sampler}")
+
+    # TensorBoard
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_dir = Path(__file__).parent.parent / args.log_dir / run_id
+    writer = SummaryWriter(log_dir=str(log_dir))
+    print(f"TensorBoard logs: {log_dir}")
 
     # Training loop
     print(f"\n--- Training ---")
@@ -799,55 +1046,105 @@ def main():
     # Compute initial skill scores (before training)
     if args.val_interval > 0:
         print("\n--- Initial Skill Scores (before training) ---")
+        # Use EMA weights for eval if available
+        if ema is not None:
+            ema.apply(model)
         skill_scores, overall_skill, overall_model, overall_baseline = compute_skill_scores(
             model, val_loader, device,
             num_samples=args.val_samples,
             diffusion_steps=args.diffusion_steps,
-            num_ensemble=args.num_ensemble
+            num_ensemble=args.num_ensemble,
+            sampler=args.sampler,
+            use_residual=use_residual,
+            guidance_scale=guidance_scale,
         )
+        if ema is not None:
+            ema.restore(model)
         print_skill_scores(skill_scores, overall_skill, overall_model, overall_baseline, epoch=-1)
         skill_history.append({'epoch': -1, 'overall_skill': overall_skill, 'per_var': skill_scores})
 
+        # Log initial metrics
+        if not np.isnan(overall_skill):
+            writer.add_scalar('val/overall_skill', overall_skill, 0)
+            writer.add_scalar('val/overall_rmse', overall_model, 0)
+            writer.add_scalar('val/baseline_rmse', overall_baseline, 0)
+            for var in STATION_VARIABLES:
+                s = skill_scores[var]
+                for metric in ['model_rmse', 'model_mae', 'model_crps', 'skill_score_rmse']:
+                    if not np.isnan(s[metric]):
+                        writer.add_scalar(f'val/{var}/{metric}', s[metric], 0)
+
     for epoch in range(args.epochs):
-        epoch_loss = training_step(model, loss_fn, optimizer, dataloader, scaler, epoch, device)
+        epoch_loss, bucket_means = training_step(
+            model, loss_fn, optimizer, dataloader, scaler, epoch, device, ema=ema,
+            use_residual=use_residual)
         losses.append(epoch_loss)
         print(f"Epoch {epoch}: Loss = {epoch_loss:.4f}")
+        writer.add_scalar('train/loss', epoch_loss, epoch + 1)
+        writer.add_scalar('train/lr', optimizer.param_groups[0]['lr'], epoch + 1)
+
+        # Log stratified losses
+        for bname, bloss in bucket_means.items():
+            writer.add_scalar(f'train/loss_{bname}', bloss, epoch + 1)
 
         # Compute skill scores at specified interval
         if args.val_interval > 0 and (epoch + 1) % args.val_interval == 0:
+            # Use EMA weights for eval
+            if ema is not None:
+                ema.apply(model)
             skill_scores, overall_skill, overall_model, overall_baseline = compute_skill_scores(
                 model, val_loader, device,
                 num_samples=args.val_samples,
                 diffusion_steps=args.diffusion_steps,
-                num_ensemble=args.num_ensemble
+                num_ensemble=args.num_ensemble,
+                sampler=args.sampler,
             )
+            if ema is not None:
+                ema.restore(model)
             print_skill_scores(skill_scores, overall_skill, overall_model, overall_baseline, epoch)
             skill_history.append({'epoch': epoch, 'overall_skill': overall_skill, 'per_var': skill_scores})
+
+            # Log to TensorBoard
+            if not np.isnan(overall_skill):
+                writer.add_scalar('val/overall_skill', overall_skill, epoch + 1)
+                writer.add_scalar('val/overall_rmse', overall_model, epoch + 1)
+                writer.add_scalar('val/baseline_rmse', overall_baseline, epoch + 1)
+            for var in STATION_VARIABLES:
+                s = skill_scores[var]
+                for metric in ['model_rmse', 'model_mae', 'model_crps', 'skill_score_rmse']:
+                    if not np.isnan(s[metric]):
+                        writer.add_scalar(f'val/{var}/{metric}', s[metric], epoch + 1)
 
             # Track best skill score
             if overall_skill < best_skill and not np.isnan(overall_skill):
                 best_skill = overall_skill
                 checkpoint_path = checkpoint_dir / f"finetune_best_skill.pt"
-                torch.save({
+                save_dict = {
                     'epoch': epoch,
                     'model_state_dict': model.state_dict(),
                     'optimizer_state_dict': optimizer.state_dict(),
                     'loss': epoch_loss,
                     'skill_score': overall_skill,
                     'skill_scores': skill_scores,
-                }, checkpoint_path)
+                }
+                if ema is not None:
+                    save_dict['ema_state_dict'] = ema.state_dict()
+                torch.save(save_dict, checkpoint_path)
                 print(f"  Saved best skill checkpoint: {checkpoint_path} (skill={overall_skill:.3f})")
 
         # Save checkpoint based on loss
         if epoch_loss < best_loss:
             best_loss = epoch_loss
             checkpoint_path = checkpoint_dir / f"finetune_best_loss.pt"
-            torch.save({
+            save_dict = {
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'loss': epoch_loss,
-            }, checkpoint_path)
+            }
+            if ema is not None:
+                save_dict['ema_state_dict'] = ema.state_dict()
+            torch.save(save_dict, checkpoint_path)
             print(f"  Saved best loss checkpoint: {checkpoint_path}")
 
         # Max steps for testing
@@ -858,18 +1155,25 @@ def main():
     # Save final checkpoint
     final_path = checkpoint_dir / f"finetune_final.pt"
     final_skill = skill_history[-1]['overall_skill'] if skill_history else float('nan')
-    torch.save({
+    save_dict = {
         'epoch': args.epochs - 1,
         'model_state_dict': model.state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
         'loss': losses[-1] if losses else 0,
         'skill_score': final_skill,
-    }, final_path)
+        'conditioning': args.conditioning,
+    }
+    if ema is not None:
+        save_dict['ema_state_dict'] = ema.state_dict()
+    torch.save(save_dict, final_path)
     print(f"Saved final checkpoint: {final_path}")
+
+    writer.close()
 
     print("\n" + "=" * 60)
     print("Training Complete")
     print("=" * 60)
+    print(f"  Conditioning: {args.conditioning}")
     print(f"  Best loss: {best_loss:.4f}")
     if skill_history:
         print(f"  Best skill score: {best_skill:.3f}")

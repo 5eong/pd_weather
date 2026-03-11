@@ -30,7 +30,6 @@ import urllib.request
 
 import numpy as np
 import rasterio
-from rasterio.merge import merge
 
 # Add src to path
 SRC_DIR = Path(__file__).parent.parent / "src"
@@ -265,76 +264,81 @@ def download_landcover(domain, mode, cache_dir, output_file):
 
     print(f"Downloaded/cached {len(tile_files)}/{len(tiles)} tiles")
 
-    # Merge and process
-    merged_file = cache_dir / "landcover" / "merged" / f"{mode}_merged.tif"
-    merged_file.parent.mkdir(parents=True, exist_ok=True)
-
-    if not merged_file.exists():
-        print("Merging tiles...")
-        src_files = [rasterio.open(f) for f in tile_files if f.exists()]
-        if not src_files:
-            return False
-
-        mosaic, transform = merge(src_files)
-
-        with rasterio.open(
-            merged_file, 'w', driver='GTiff',
-            height=mosaic.shape[1], width=mosaic.shape[2],
-            count=1, dtype=mosaic.dtype,
-            crs=src_files[0].crs, transform=transform, compress='deflate'
-        ) as dst:
-            dst.write(mosaic[0], 1)
-
-        for src in src_files:
-            src.close()
-    else:
-        print("Using cached merged land cover")
-
-    # Process to 1km using majority class
-    print("Aggregating to 1km (this may take a while for large domains)...")
+    # Aggregate to 1km directly from tiles (no merge — avoids 100+ GiB allocation)
+    print("Aggregating to 1km tile-by-tile (memory-efficient)...")
     target_lats, target_lons = get_target_grid(domain)
+    output_shape = (len(target_lats), len(target_lons))
+    landcover_1km = np.zeros(output_shape, dtype=np.uint8)
 
-    with rasterio.open(merged_file) as src:
-        lc_data = src.read(1)
-        pixel_size = src.res[0]
-        km_per_deg = 111.0
-        window_size = int(1.0 / (pixel_size * km_per_deg))  # ~100 for 10m data
+    km_per_deg = 111.0
+    half_km_deg = 0.5 / km_per_deg  # half a 1km pixel in degrees
 
-        output_shape = (len(target_lats), len(target_lons))
-        landcover_1km = np.zeros(output_shape, dtype=np.uint8)
+    for t_idx, tile_file in enumerate(tile_files):
+        if not tile_file.exists():
+            continue
 
-        west, south, east, north = bounds
+        try:
+            src = rasterio.open(tile_file)
+            tile_bounds = src.bounds  # left, bottom, right, top
+            pixel_size = src.res[0]
+            tile_west, tile_south, tile_east, tile_north = (
+                tile_bounds.left, tile_bounds.bottom,
+                tile_bounds.right, tile_bounds.top)
 
-        for i, lat in enumerate(target_lats):
-            if i % 100 == 0 and i > 0:
-                print(f"  Progress: {i}/{len(target_lats)} rows")
+            # Find which 1km output pixels overlap this tile
+            lat_mask = (target_lats - half_km_deg < tile_north) & \
+                       (target_lats + half_km_deg > tile_south)
+            lon_mask = (target_lons - half_km_deg < tile_east) & \
+                       (target_lons + half_km_deg > tile_west)
 
-            for j, lon in enumerate(target_lons):
-                # Get window of pixels
-                lat_deg = 1.0 / km_per_deg
-                lon_deg = 1.0 / km_per_deg
+            lat_indices = np.where(lat_mask)[0]
+            lon_indices = np.where(lon_mask)[0]
 
-                row_start = int((north - lat - lat_deg/2) / pixel_size)
-                row_end = int((north - lat + lat_deg/2) / pixel_size)
-                col_start = int((lon - lon_deg/2 - west) / pixel_size)
-                col_end = int((lon + lon_deg/2 - west) / pixel_size)
+            if len(lat_indices) == 0 or len(lon_indices) == 0:
+                src.close()
+                continue
 
-                row_start = max(0, min(row_start, lc_data.shape[0]))
-                row_end = max(0, min(row_end, lc_data.shape[0]))
-                col_start = max(0, min(col_start, lc_data.shape[1]))
-                col_end = max(0, min(col_end, lc_data.shape[1]))
+            print(f"  Tile {t_idx+1}/{len(tile_files)}: {tile_file.stem} "
+                  f"({len(lat_indices)}x{len(lon_indices)} output pixels)")
+
+            # Read tile data
+            tile_data = src.read(1)
+            src.close()
+        except Exception as e:
+            print(f"  ⚠️  Skipping corrupt tile {tile_file.stem}: {e}")
+            print(f"     Delete and re-run to re-download: {tile_file}")
+            continue
+
+        for i in lat_indices:
+            lat = target_lats[i]
+            for j in lon_indices:
+                lon = target_lons[j]
+
+                # Skip if already filled by a previous tile
+                if landcover_1km[i, j] > 0:
+                    continue
+
+                row_start = int((tile_north - lat - half_km_deg) / pixel_size)
+                row_end = int((tile_north - lat + half_km_deg) / pixel_size)
+                col_start = int((lon - half_km_deg - tile_west) / pixel_size)
+                col_end = int((lon + half_km_deg - tile_west) / pixel_size)
+
+                row_start = max(0, min(row_start, tile_data.shape[0]))
+                row_end = max(0, min(row_end, tile_data.shape[0]))
+                col_start = max(0, min(col_start, tile_data.shape[1]))
+                col_end = max(0, min(col_end, tile_data.shape[1]))
 
                 if row_start < row_end and col_start < col_end:
-                    window = lc_data[row_start:row_end, col_start:col_end]
+                    window = tile_data[row_start:row_end, col_start:col_end]
                     valid = window[window > 0]
                     if len(valid) > 0:
                         values, counts = np.unique(valid, return_counts=True)
                         landcover_1km[i, j] = values[np.argmax(counts)]
 
-        coverage = (landcover_1km > 0).sum()
-        print(f"  Output: {landcover_1km.shape}, {coverage}/{landcover_1km.size} pixels with data")
-        if coverage > 0:
-            print(f"  Classes: {np.unique(landcover_1km[landcover_1km > 0])}")
+    coverage = (landcover_1km > 0).sum()
+    print(f"  Output: {landcover_1km.shape}, {coverage}/{landcover_1km.size} pixels with data")
+    if coverage > 0:
+        print(f"  Classes: {np.unique(landcover_1km[landcover_1km > 0])}")
 
     np.save(output_file, landcover_1km)
     print(f"✓ Saved: {output_file.name} ({output_file.stat().st_size/1024/1024:.2f} MB)")
